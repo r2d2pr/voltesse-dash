@@ -54,6 +54,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.database import TelemetryRecord
+from src.obd_diag_widget import OBDDiagnosticsPage
 
 
 # =====================================================================
@@ -3476,7 +3477,8 @@ class VoltesseDashboard(QMainWindow):
         self.battery_speed_pod = CompactSpeedPod()
         self.powertrain_speed_pod = CompactSpeedPod()
         self.tpms_speed_pod = CompactSpeedPod()
-        self.compact_speed_pods = [self.battery_speed_pod, self.powertrain_speed_pod, self.tpms_speed_pod]
+        self.obd_speed_pod = CompactSpeedPod()
+        self.compact_speed_pods = [self.battery_speed_pod, self.powertrain_speed_pod, self.tpms_speed_pod, self.obd_speed_pod]
         self.compact_speed_widget = self.battery_speed_pod
 
         # Page 1: Battery & Energy Diagnostics + Compact Speed View
@@ -3508,6 +3510,16 @@ class VoltesseDashboard(QMainWindow):
         self.page3_layout.addWidget(self.tpms_speed_pod)
         self.page3_layout.addWidget(self.tpms_page, stretch=1)
         self.page_stack.addWidget(self.page3_container)       # Index 3
+
+        # Page 4: Dedicated OBD-II Live Diagnostics + Compact Speed View (F4 Mode)
+        self.obd_page = OBDDiagnosticsPage()
+        self.page4_container = QWidget()
+        self.page4_layout = QHBoxLayout(self.page4_container)
+        self.page4_layout.setContentsMargins(0, 0, 0, 0)
+        self.page4_layout.setSpacing(8)
+        self.page4_layout.addWidget(self.obd_speed_pod)
+        self.page4_layout.addWidget(self.obd_page, stretch=1)
+        self.page_stack.addWidget(self.page4_container)       # Index 4
 
         self.main_layout.addWidget(self.page_stack, stretch=1)
 
@@ -3794,6 +3806,8 @@ class VoltesseDashboard(QMainWindow):
         self._held_keys.clear()
         self._update_simulation_keys()
         self._update_op_mode_badge_style(mode)
+        if mode != "OBD" and getattr(self, "active_hero_view", "SPEED") == "OBD":
+            self.set_page(0, animated=False)
 
     def _update_op_mode_badge_style(self, mode: str) -> None:
         if mode == "RACE":
@@ -3813,7 +3827,13 @@ class VoltesseDashboard(QMainWindow):
             self.op_mode_badge.setStyleSheet(
                 "background-color: rgba(154, 230, 180, 0.20); color: #5CFFC7; padding: 2px 10px; border-radius: 4px; border: 1px solid #5CFFC7; font-weight: bold;"
             )
-            self.controls_hint.setText("[TEST: AUTO ONLY | V:VIEW | X:SWAP | B:THEME | 1:RACE | 2:SIM | U:UNITS | L:LOG | SPACE:PAUSE]")
+            self.controls_hint.setText("[TEST: AUTO ONLY | V:VIEW | X:SWAP | B:THEME | 1:RACE | 2:SIM | 4:OBD | U:UNITS | L:LOG | SPACE:PAUSE]")
+        elif mode == "OBD":
+            self.op_mode_badge.setText("OBD-II [CAN0]")
+            self.op_mode_badge.setStyleSheet(
+                "background-color: rgba(255, 184, 0, 0.22); color: #FFB800; padding: 2px 10px; border-radius: 4px; border: 1px solid #FFB800; font-weight: bold;"
+            )
+            self.controls_hint.setText("[OBD-II LIVE | 1:RACE | 2:SIM | 3:TEST | 4:OBD | V:VIEW | X:SWAP | B:THEME | SPACE:PAUSE]")
 
     def _flash_nav_btn(self, btn: QPushButton) -> None:
         """Briefly flashes chevron button for tactile visual feedback."""
@@ -3840,13 +3860,17 @@ class VoltesseDashboard(QMainWindow):
             self.page_stack.set_animation_enabled(enabled)
 
     PAGE_NAMES = ["SPEED", "BATTERY", "POWERTRAIN", "TPMS"]
+    OBD_PAGE_NAMES = ["SPEED", "OBD", "BATTERY", "POWERTRAIN", "TPMS"]
+    _PAGE_STACK_INDEX = {"SPEED": 0, "BATTERY": 1, "POWERTRAIN": 2, "TPMS": 3, "OBD": 4}
 
     def set_page(self, index: int, direction: Optional[str] = None, animated: bool = True) -> None:
         """Sets the active full-width page in the main cluster stack with smooth slide animation."""
+        pages = self.OBD_PAGE_NAMES if getattr(self, "current_mode", "RACE") == "OBD" else self.PAGE_NAMES
         prev_idx = self.current_page_idx
-        self.current_page_idx = index % len(self.PAGE_NAMES)
-        p_name = self.PAGE_NAMES[self.current_page_idx]
+        self.current_page_idx = index % len(pages)
+        p_name = pages[self.current_page_idx]
         self.active_hero_view = p_name
+        stack_idx = self._PAGE_STACK_INDEX.get(p_name, 0)
 
         if direction is None:
             if self.current_page_idx > prev_idx:
@@ -3855,12 +3879,12 @@ class VoltesseDashboard(QMainWindow):
                 direction = "LEFT"
 
         if hasattr(self.page_stack, "slide_to_index"):
-            self.page_stack.slide_to_index(self.current_page_idx, direction=direction, animated=animated)
+            self.page_stack.slide_to_index(stack_idx, direction=direction, animated=animated)
         else:
-            self.page_stack.setCurrentIndex(self.current_page_idx)
+            self.page_stack.setCurrentIndex(stack_idx)
 
         swap_suffix = " [⇄]" if self.swap_wings else ""
-        self.page_title_label.setText(f"◄ {p_name} [{self.current_page_idx+1}/4]{swap_suffix} ►")
+        self.page_title_label.setText(f"◄ {p_name} [{self.current_page_idx+1}/{len(pages)}]{swap_suffix} ►")
 
         # Ensure container children are properly visible
         if hasattr(self, "battery_speed_pod"):
@@ -3899,6 +3923,13 @@ class VoltesseDashboard(QMainWindow):
             self.ready_badge.setVisible(False)
             self.wing_1_top_stack.setCurrentIndex(1)
             self.wing_2_stack.setCurrentIndex(0)
+        elif p_name == "OBD":
+            self.nav_frame.setStyleSheet("background-color: rgba(26, 20, 6, 0.9); border: 1px solid rgba(255, 184, 0, 0.55); border-radius: 4px;")
+            self.page_title_label.setStyleSheet("color: #FFB800; font-weight: bold; font-size: 8pt;")
+            self.speed_hud_badge.setVisible(False)
+            self.ready_badge.setVisible(False)
+            self.wing_1_top_stack.setCurrentIndex(1)
+            self.wing_2_stack.setCurrentIndex(0)
 
         if hasattr(self, "_last_record") and self._last_record is not None:
             self.update_telemetry(self._last_record)
@@ -3916,6 +3947,10 @@ class VoltesseDashboard(QMainWindow):
         if hasattr(self, "nav_prev_btn"):
             self._flash_nav_btn(self.nav_prev_btn)
         self.set_page(self.current_page_idx - 1, direction="LEFT")
+
+    def update_obd_diagnostics(self, extra: dict) -> None:
+        """Stores latest OBD-II extra diagnostic PIDs for the OBD Diagnostics page."""
+        self._obd_extra = dict(extra) if extra else {}
 
     def set_hero_view(self, view_name: str) -> None:
         """Sets the active widget page in the central stack by name."""
@@ -4226,6 +4261,8 @@ class VoltesseDashboard(QMainWindow):
         self.speed_hud_badge.setText(f"{int(round(disp_speed))} MPH [{display_gear}]")
 
         # Battery & Voltage
+        if self.current_mode == "OBD" and hasattr(self, "obd_page"):
+            self.obd_page.update_from_record(record, getattr(self, "_obd_extra", {}))
         self.battery_widget.set_battery_data(
             record.battery_soc, record.battery_voltage, record.battery_current
         )
@@ -4415,8 +4452,11 @@ class VoltesseDashboard(QMainWindow):
         elif key in (Qt.Key.Key_3, Qt.Key.Key_F3):
             self.mode_switch_requested.emit("TEST")
             return
+        elif key in (Qt.Key.Key_4, Qt.Key.Key_F4):
+            self.mode_switch_requested.emit("OBD")
+            return
         elif key == Qt.Key.Key_Tab:
-            order = ["RACE", "SIMULATION", "TEST"]
+            order = ["RACE", "SIMULATION", "TEST", "OBD"]
             curr_idx = order.index(self.current_mode) if self.current_mode in order else 0
             next_mode = order[(curr_idx + 1) % len(order)]
             self.mode_switch_requested.emit(next_mode)

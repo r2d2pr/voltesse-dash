@@ -122,10 +122,14 @@ voltesse-dash/
 ├── src/
 │   ├── __init__.py            # Package version (v6.1.0)
 │   ├── can_bus_source.py      # CAN Bus interface, frame decoders, and synchronized mock transmitter
+│   ├── obd_bus_source.py      # Standard OBD-II (SAE J1979) CAN poller & native C bridge (F4 OBD Mode)
+│   ├── obd_diag_widget.py     # Dedicated 6-card OBD-II Live Diagnostics page (F4 OBD Mode)
 │   ├── simulation_source.py   # Video-game interactive EV dynamics engine (W/A/S/D, 6-speed manual, D1-D6 auto)
 │   ├── telemetry_source.py    # Autonomous EV driving cycle telemetry stream (Test Mode, D1-D6 auto)
 │   ├── dashboard_gui.py       # PyQt6 digital cluster interface & 800x480 auto-scaling engine
 │   └── database.py            # PostgreSQL persistence: batched writer, sessions, retention, write controls, exports
+├── native/
+│   └── obd_poller.c           # High-speed C SocketCAN OBD-II poller (~25-30 Hz, kernel CAN_RAW_FILTER)
 ├── figma-gui/                 # Authenticated Technician Web Portal (FastAPI + React 19)
 │   ├── backend/               # FastAPI async REST/WebSocket engine & database adapter
 │   ├── web/                   # React 19 / Vite cyber pit-wall client (Recharts traces)
@@ -148,7 +152,8 @@ voltesse-dash/
 | `1` / `Fn 1` / `Num 1` | Switch to **Race Mode (CAN Bus)** | Global |
 | `2` / `F2` / `Num 2` | Switch to **Simulation Mode (Keyboard Game)** | Global |
 | `3` / `F3` / `Num 3` | Switch to **Test Mode (Autonomous Mock)** | Global |
-| `Tab` | Cycle through Operating Modes (Race ➔ Sim ➔ Test) | Global |
+| `4` / `F4` | Switch to **OBD Mode (Live SAE J1979 OBD-II over CAN, no DB logging)** | Global |
+| `Tab` | Cycle through Operating Modes (Race ➔ Sim ➔ Test ➔ OBD) | Global |
 | `T` | **Toggle Transmission (Auto ⮂ Manual)** | **Race & Sim Modes** *(Disabled in Test Mode)* |
 | `E` | **Upshift** (`1` ➔ `6` in Manual, or selector in Auto) | Global |
 | `C` | **Downshift** (`6` ➔ `1` ➔ `N` ➔ `R` in Manual, or selector in Auto) | Global |
@@ -185,6 +190,16 @@ python3 -m uvicorn backend.app:create_app --factory --host 0.0.0.0 --port 8501
 - **Diagnostics Channel**: High-resolution performance curves (Energy Efficiency vs. Speed, Power Draw vs. Motor Temp, Battery SoC vs. Distance, Power Draw vs. RPM, Motor Temp rise vs. Time).
 - **Sessions Channel**: Historical timing-board log with session duration, peak thermals (`°F`), max speed (`MPH`), and total distance (`mi`).
 - **Settings Channel**: Calibration of motor thermal warning limit (`110°F`–`230°F`, default `160°F`), low battery alert threshold (`5%`–`40%`, default `20%`), and dynamic OLED palette calibration.
+
+---
+
+### OBD-II Mode (`F4` / `--mode OBD`)
+
+Dedicated live-display mode for standard OBD-II vehicles over SocketCAN (`can0`) without touching EV CAN (`F1`) or writing to PostgreSQL. On Raspberry Pi / Linux, compile the native C poller for ~25–30 Hz responsiveness:
+
+```bash
+gcc -O2 -Wall -o native/obd_poller native/obd_poller.c
+```
 
 ---
 

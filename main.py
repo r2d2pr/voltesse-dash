@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import QApplication
 from src.can_bus_source import CANTelemetrySource
 from src.dashboard_gui import VoltesseDashboard
 from src.database import DatabaseManager, redact_db_url
+from src.obd_bus_source import OBDTelemetrySource
 from src.simulation_source import SimulationTelemetryStream
 from src.telemetry_source import MockTelemetryStream
 
@@ -41,7 +42,12 @@ logging.basicConfig(
 logger = logging.getLogger("voltesse.main")
 
 # Operating mode -> VEHICLE_SESSION.source_type
-MODE_TO_SOURCE_TYPE = {"RACE": "CAN_BUS", "SIMULATION": "SIMULATION", "TEST": "TEST"}
+MODE_TO_SOURCE_TYPE = {
+    "RACE": "CAN_BUS",
+    "SIMULATION": "SIMULATION",
+    "TEST": "TEST",
+    "OBD": "OBD_II",
+}
 
 
 class VoltesseApp:
@@ -186,9 +192,9 @@ class VoltesseApp:
             read_only=self.db_manager.read_only,
         )
 
-        # 3. Initialize Three Telemetry Sources
-        logger.info("Initializing Telemetry Sources (Race CAN, Game Sim, Test Autonomous)...")
-        # Mode 1: Default Race Mode (CAN Bus only)
+        # 3. Initialize Telemetry Sources
+        logger.info("Initializing Telemetry Sources (Race CAN, Game Sim, Test Autonomous, OBD-II)...")
+        # Mode 1: Default Race Mode (Pure EV CAN Bus)
         self.can_stream = CANTelemetrySource(
             interface=args.can_interface,
             channel=args.can_channel,
@@ -205,10 +211,16 @@ class VoltesseApp:
             update_interval_ms=args.interval_ms
         )
 
+        # Mode 4: Standard OBD-II PID Polling Mode (live display only, no DB logging)
+        self.obd_stream = OBDTelemetrySource(
+            interface=args.can_interface,
+            channel=args.can_channel,
+        )
+
         self.current_mode: Optional[str] = None
 
         # Record each source's connection status with its readings (TELEMETRY_LOG.signal_status)
-        for stream in (self.can_stream, self.sim_stream, self.test_stream):
+        for stream in (self.can_stream, self.sim_stream, self.test_stream, self.obd_stream):
             stream.status_changed.connect(self.db_manager.set_signal_status)
 
         # 4. Wire Interactive Signals from GUI
@@ -273,7 +285,7 @@ class VoltesseApp:
             mot_f = round((mot_c * 9.0 / 5.0) + 32.0, 1)
             inv_f = round((inv_c * 9.0 / 5.0) + 32.0, 1)
             bat_f = round((bat_c * 9.0 / 5.0) + 32.0, 1)
-            payload = json.dumps({
+            payload_dict = {
                 "speed": round(speed_kmh * 0.621371, 1),
                 "rpm": int(getattr(record, "motor_rpm", 0) or 0),
                 "battery": round(soc, 1),
@@ -297,7 +309,10 @@ class VoltesseApp:
                 "driver": getattr(self, "driver_name", "Driver 1"),
                 "timestamp": now,
                 "mode": self.current_mode,
-            }).encode("utf-8")
+            }
+            if self.current_mode == "OBD" and self.obd_stream.extra_diagnostics:
+                payload_dict["obd_extra"] = dict(self.obd_stream.extra_diagnostics)
+            payload = json.dumps(payload_dict).encode("utf-8")
             self._udp_sock.sendto(payload, self._udp_target)
         except Exception:
             pass  # Non-blocking fire-and-forget; never stall vehicle GUI
@@ -322,13 +337,7 @@ class VoltesseApp:
         action = cmd.get("action")
         logger.info("Received pit-wall vehicle command: %s", cmd)
 
-        stream = None
-        if self.current_mode == "RACE":
-            stream = self.can_stream
-        elif self.current_mode == "SIMULATION":
-            stream = self.sim_stream
-        elif self.current_mode == "TEST":
-            stream = self.test_stream
+        stream = self._stream_for_mode(self.current_mode)
 
         if action == "SET_DRIVE_MODE":
             mode = cmd.get("value")
@@ -379,78 +388,55 @@ class VoltesseApp:
                     self.db_manager.update_driver_identifier(name)
                 logger.info("Updated driver name to '%s' via pitwall command", name)
 
+    def _stream_for_mode(self, mode: Optional[str]):
+        """Returns the telemetry stream object for the given operating mode."""
+        return {
+            "RACE": self.can_stream,
+            "SIMULATION": self.sim_stream,
+            "TEST": self.test_stream,
+            "OBD": self.obd_stream,
+        }.get(mode or "")
+
     def switch_mode(self, mode: str) -> None:
         """
-        Dynamically transitions between the three telemetry modes:
-        - RACE: CAN Bus direct
+        Dynamically transitions between telemetry modes:
+        - RACE: Pure EV CAN Bus
         - SIMULATION: Interactive video game controls
         - TEST: Autonomous mock stream
+        - OBD: Standard OBD-II PID polling (live display only, no DB logging)
         """
         if mode == self.current_mode:
             return
 
         logger.info("Switching operating mode to: %s", mode)
-        self.db_manager.set_source_type(MODE_TO_SOURCE_TYPE.get(mode, "CAN_BUS"))
+        if mode != "OBD":
+            self.db_manager.set_source_type(MODE_TO_SOURCE_TYPE.get(mode, "CAN_BUS"))
 
-        # Disconnect and pause previous active stream
-        if self.current_mode == "RACE":
-            try:
-                self.can_stream.telemetry_received.disconnect(self.gui.update_telemetry)
-                self.can_stream.telemetry_received.disconnect(self.db_manager.log_telemetry)
-                self.can_stream.telemetry_received.disconnect(self._track_stats)
-                self.can_stream.telemetry_received.disconnect(self._broadcast_telemetry_udp)
-            except Exception:
-                pass
-            if self.can_stream.isRunning():
-                self.can_stream.stop()
+        prev_stream = self._stream_for_mode(self.current_mode)
+        if prev_stream is not None:
+            for slot in (
+                self.gui.update_telemetry,
+                self.db_manager.log_telemetry,
+                self._track_stats,
+                self._broadcast_telemetry_udp,
+            ):
+                try:
+                    prev_stream.telemetry_received.disconnect(slot)
+                except Exception:
+                    pass
+            if prev_stream.isRunning():
+                prev_stream.stop()
 
-        elif self.current_mode == "SIMULATION":
-            try:
-                self.sim_stream.telemetry_received.disconnect(self.gui.update_telemetry)
-                self.sim_stream.telemetry_received.disconnect(self.db_manager.log_telemetry)
-                self.sim_stream.telemetry_received.disconnect(self._track_stats)
-                self.sim_stream.telemetry_received.disconnect(self._broadcast_telemetry_udp)
-            except Exception:
-                pass
-            if self.sim_stream.isRunning():
-                self.sim_stream.stop()
-
-        elif self.current_mode == "TEST":
-            try:
-                self.test_stream.telemetry_received.disconnect(self.gui.update_telemetry)
-                self.test_stream.telemetry_received.disconnect(self.db_manager.log_telemetry)
-                self.test_stream.telemetry_received.disconnect(self._track_stats)
-                self.test_stream.telemetry_received.disconnect(self._broadcast_telemetry_udp)
-            except Exception:
-                pass
-            if self.test_stream.isRunning():
-                self.test_stream.stop()
-
-        # Connect and start the new active stream
         self.current_mode = mode
-        if mode == "RACE":
-            self.can_stream.telemetry_received.connect(self.gui.update_telemetry)
-            self.can_stream.telemetry_received.connect(self.db_manager.log_telemetry)
-            self.can_stream.telemetry_received.connect(self._track_stats)
-            self.can_stream.telemetry_received.connect(self._broadcast_telemetry_udp)
-            if not self.can_stream.isRunning():
-                self.can_stream.start()
-
-        elif mode == "SIMULATION":
-            self.sim_stream.telemetry_received.connect(self.gui.update_telemetry)
-            self.sim_stream.telemetry_received.connect(self.db_manager.log_telemetry)
-            self.sim_stream.telemetry_received.connect(self._track_stats)
-            self.sim_stream.telemetry_received.connect(self._broadcast_telemetry_udp)
-            if not self.sim_stream.isRunning():
-                self.sim_stream.start()
-
-        elif mode == "TEST":
-            self.test_stream.telemetry_received.connect(self.gui.update_telemetry)
-            self.test_stream.telemetry_received.connect(self.db_manager.log_telemetry)
-            self.test_stream.telemetry_received.connect(self._track_stats)
-            self.test_stream.telemetry_received.connect(self._broadcast_telemetry_udp)
-            if not self.test_stream.isRunning():
-                self.test_stream.start()
+        next_stream = self._stream_for_mode(mode)
+        if next_stream is not None:
+            next_stream.telemetry_received.connect(self.gui.update_telemetry)
+            if mode != "OBD":
+                next_stream.telemetry_received.connect(self.db_manager.log_telemetry)
+            next_stream.telemetry_received.connect(self._track_stats)
+            next_stream.telemetry_received.connect(self._broadcast_telemetry_udp)
+            if not next_stream.isRunning():
+                next_stream.start()
 
         # Inform GUI of operating mode change
         self.gui.set_operating_mode(mode)
@@ -467,62 +453,41 @@ class VoltesseApp:
 
     def _cycle_drive_mode(self) -> None:
         """Cycles vehicle drive modes (ECO -> DRIVE -> SPORT)."""
-        if self.current_mode == "RACE":
-            new_mode = self.can_stream.cycle_drive_mode()
-            logger.info("Race CAN drive mode set to: %s", new_mode)
-        elif self.current_mode == "SIMULATION":
-            new_mode = self.sim_stream.cycle_drive_mode()
-            logger.info("Simulation drive mode set to: %s", new_mode)
-        elif self.current_mode == "TEST":
-            new_mode = self.test_stream.cycle_drive_mode()
-            logger.info("Test drive mode set to: %s", new_mode)
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            new_mode = stream.cycle_drive_mode()
+            logger.info("%s drive mode set to: %s", self.current_mode, new_mode)
 
     def _toggle_transmission(self) -> None:
-        """Toggles between AUTO and MANUAL transmission (restricted to Race and Sim modes)."""
-        if self.current_mode == "RACE":
-            new_mode = self.can_stream.toggle_transmission_mode()
-            logger.info("Race CAN transmission mode toggled to: %s", new_mode)
-        elif self.current_mode == "SIMULATION":
-            new_mode = self.sim_stream.toggle_transmission_mode()
-            logger.info("Simulation transmission mode toggled to: %s", new_mode)
-        elif self.current_mode == "TEST":
+        """Toggles between AUTO and MANUAL transmission (restricted in TEST mode)."""
+        if self.current_mode == "TEST":
             logger.warning("Transmission toggle rejected: TEST mode is restricted to AUTO.")
+            return
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            new_mode = stream.toggle_transmission_mode()
+            logger.info("%s transmission mode toggled to: %s", self.current_mode, new_mode)
 
     def _shift_up(self) -> None:
         """Shifts up sequentially in manual mode, or advances selector in auto mode."""
-        if self.current_mode == "RACE":
-            new_gear = self.can_stream.shift_up()
-            logger.info("Race CAN shifted up to: %s", new_gear)
-        elif self.current_mode == "SIMULATION":
-            new_gear = self.sim_stream.shift_up()
-            logger.info("Sim shifted up to: %s", new_gear)
-        elif self.current_mode == "TEST":
-            new_gear = self.test_stream.shift_up()
-            logger.info("Test shifted up to: %s", new_gear)
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            new_gear = stream.shift_up()
+            logger.info("%s shifted up to: %s", self.current_mode, new_gear)
 
     def _shift_down(self) -> None:
         """Shifts down sequentially in manual mode, or reverses selector in auto mode."""
-        if self.current_mode == "RACE":
-            new_gear = self.can_stream.shift_down()
-            logger.info("Race CAN shifted down to: %s", new_gear)
-        elif self.current_mode == "SIMULATION":
-            new_gear = self.sim_stream.shift_down()
-            logger.info("Sim shifted down to: %s", new_gear)
-        elif self.current_mode == "TEST":
-            new_gear = self.test_stream.shift_down()
-            logger.info("Test shifted down to: %s", new_gear)
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            new_gear = stream.shift_down()
+            logger.info("%s shifted down to: %s", self.current_mode, new_gear)
 
     def _shift_gear(self) -> None:
         """Cycles gears forward (G key)."""
-        if self.current_mode == "RACE":
-            new_gear = self.can_stream.shift_gear()
-            logger.info("Race CAN gear shifted to: %s", new_gear)
-        elif self.current_mode == "SIMULATION":
-            new_gear = self.sim_stream.shift_gear()
-            logger.info("Sim gear shifted to: %s", new_gear)
-        elif self.current_mode == "TEST":
-            new_gear = self.test_stream.shift_gear()
-            logger.info("Test gear shifted to: %s", new_gear)
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            new_gear = stream.shift_gear()
+            logger.info("%s gear shifted to: %s", self.current_mode, new_gear)
 
     def _toggle_units(self) -> None:
         """Logs runtime toggle of units."""
@@ -552,21 +517,18 @@ class VoltesseApp:
 
     def _toggle_pause(self) -> None:
         """Pauses or resumes the active stream (Space key)."""
-        if self.current_mode == "RACE":
-            p = self.can_stream.toggle_pause()
-            logger.info("CAN stream paused: %s", p)
-        elif self.current_mode == "SIMULATION":
-            p = self.sim_stream.toggle_pause()
-            logger.info("Simulation stream paused: %s", p)
-        elif self.current_mode == "TEST":
-            p = self.test_stream.toggle_pause()
-            logger.info("Test stream paused: %s", p)
+        stream = self._stream_for_mode(self.current_mode)
+        if stream is not None:
+            p = stream.toggle_pause()
+            logger.info("%s stream paused: %s", self.current_mode, p)
 
     def _track_stats(self, record) -> None:
         if record.speed_kmh > self._max_speed:
             self._max_speed = record.speed_kmh
         self._total_distance = record.trip_distance_km
         self._final_soc = record.battery_soc
+        if self.current_mode == "OBD" and hasattr(self.gui, "update_obd_diagnostics"):
+            self.gui.update_obd_diagnostics(self.obd_stream.extra_diagnostics)
 
     def start(self) -> int:
         """Enters Qt event loop."""
@@ -577,7 +539,7 @@ class VoltesseApp:
         """Clean shutdown handler ensuring threads and DB connections flush."""
         logger.info("Shutting down Voltesse Dash...")
 
-        for stream in (self.can_stream, self.sim_stream, self.test_stream):
+        for stream in (self.can_stream, self.sim_stream, self.test_stream, self.obd_stream):
             if stream.isRunning():
                 stream.stop()
 
@@ -608,7 +570,7 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         type=str,
         default="RACE",
-        choices=["RACE", "SIMULATION", "TEST"],
+        choices=["RACE", "SIMULATION", "TEST", "OBD"],
         help="Initial telemetry operating mode (default: RACE - CAN Bus)",
     )
     parser.add_argument(
