@@ -895,7 +895,10 @@ function Sessions({ api, onSelect, selected }) {
     if (!window.confirm("⚠️ DANGER: Are you sure you want to permanently delete ALL vehicle sessions and wipe all telemetry logs? This cannot be undone.")) return;
     setDeleteBusy(true);
     try {
-      await api('/sessions/delete-all', { method: 'POST' });
+      await api('/sessions/delete-all', {
+        method: 'POST',
+        body: JSON.stringify({ confirm: 'DELETE ALL SESSIONS' })
+      });
       onSelect(null);
       setSelectedIds([]);
       setVersion(v => v + 1);

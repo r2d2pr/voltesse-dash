@@ -100,6 +100,24 @@ CREATE TABLE IF NOT EXISTS backup_log (
 CREATE INDEX IF NOT EXISTS idx_backup_time ON backup_log (backup_timestamp DESC);
 
 -- ---------------------------------------------------------------------
+-- DELETION_AUDIT: one row per session delete, written in the same
+-- transaction as the delete. username is copied so the record survives
+-- the account being removed. No FK to vehicle_session: those rows are gone.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS deletion_audit (
+    audit_id               INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    technician_id          INT REFERENCES technician_user(technician_id) ON DELETE SET NULL,
+    username               TEXT NOT NULL,
+    action                 TEXT NOT NULL CHECK (action IN ('DELETE_ONE', 'DELETE_BATCH', 'DELETE_ALL')),
+    session_ids            INT[] NOT NULL,
+    sessions_deleted       INT NOT NULL,
+    telemetry_rows_deleted BIGINT NOT NULL,
+    backup_id              INT REFERENCES backup_log(backup_id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deletion_audit_time ON deletion_audit (created_at DESC);
+
+-- ---------------------------------------------------------------------
 -- Retention (SRS PR-4: at least 15 days OR the most recent 15-20 sessions).
 -- Deletes a session only if it is BOTH outside the newest keep_sessions AND
 -- older than keep_days. keep_days = 0 gives pure session-based retention.

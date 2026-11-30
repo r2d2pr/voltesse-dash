@@ -425,59 +425,77 @@ class DatabaseManager:
             logger.error("Could not update driver for session %d: %s", target_id, e)
             return False
 
-    def delete_session(self, session_id: int) -> bool:
-        """Deletes a session and cascades to its telemetry logs."""
-        if self.read_only or not self.is_write_enabled():
-            return False
-        try:
-            with self._get_connection(read_only=False) as conn:
-                res = conn.execute(
-                    "DELETE FROM vehicle_session WHERE session_id = %s", (session_id,)
-                )
-                deleted = (res.rowcount or 0) > 0
-            if session_id == self._current_session_id:
-                self._current_session_id = None
-                self._session_source = None
-            if deleted:
-                logger.info("Deleted session ID: %d", session_id)
-            return deleted
-        except psycopg.Error as e:
-            logger.error("Could not delete session %d: %s", session_id, e)
-            return False
+    @staticmethod
+    def delete_sessions_audited(
+        conn: psycopg.Connection,
+        session_ids: Optional[List[int]],
+        username: str,
+        technician_id: Optional[int] = None,
+        backup_id: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        """
+        The only session delete in the project (the technician API calls it too).
+        session_ids=None deletes every session. A deletion_audit row is written in the
+        caller's transaction, so the delete and its audit commit or roll back together.
+        Returns (sessions_deleted, telemetry_rows_deleted).
+        """
+        if session_ids is None:
+            action = "DELETE_ALL"
+            # Blocks the telemetry writer so the counts match exactly what TRUNCATE removes.
+            conn.execute("LOCK TABLE vehicle_session, telemetry_log IN ACCESS EXCLUSIVE MODE")
+            ids = [r["session_id"] for r in conn.execute(
+                "SELECT session_id FROM vehicle_session ORDER BY session_id")]
+            rows = conn.execute("SELECT count(*) AS n FROM telemetry_log").fetchone()["n"]
+            # No RESTART IDENTITY: reused session IDs would make old audit rows ambiguous.
+            conn.execute("TRUNCATE TABLE telemetry_log, vehicle_session")
+        else:
+            action = "DELETE_ONE" if len(session_ids) == 1 else "DELETE_BATCH"
+            # FOR UPDATE stops new readings landing in these sessions between count and delete.
+            ids = [r["session_id"] for r in conn.execute(
+                "SELECT session_id FROM vehicle_session WHERE session_id = ANY(%s)"
+                " ORDER BY session_id FOR UPDATE", (session_ids,))]
+            if not ids:
+                return 0, 0  # nothing matched, nothing to audit
+            rows = conn.execute(
+                "SELECT count(*) AS n FROM telemetry_log WHERE session_id = ANY(%s)", (ids,)
+            ).fetchone()["n"]
+            conn.execute("DELETE FROM vehicle_session WHERE session_id = ANY(%s)", (ids,))
+        conn.execute(
+            """
+            INSERT INTO deletion_audit (technician_id, username, action, session_ids,
+                                        sessions_deleted, telemetry_rows_deleted, backup_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (technician_id, username, action, ids, len(ids), rows, backup_id),
+        )
+        logger.info("%s by %s: %d session(s), %d reading(s)", action, username, len(ids), rows)
+        return len(ids), rows
 
-    def delete_sessions(self, session_ids: List[int]) -> int:
-        """Deletes multiple sessions by ID, cascading to their telemetry logs."""
-        if not session_ids or self.read_only or not self.is_write_enabled():
-            return 0
+    def delete_sessions(self, session_ids: Optional[List[int]]) -> Optional[int]:
+        """
+        Deletes sessions (all of them when session_ids is None), audited as the cockpit.
+        Returns how many were deleted, or None if the delete failed.
+        """
+        if session_ids == [] or self.read_only or not self.is_write_enabled():
+            return 0 if session_ids == [] else None
         try:
             with self._get_connection(read_only=False) as conn:
-                res = conn.execute(
-                    "DELETE FROM vehicle_session WHERE session_id = ANY(%s)", (session_ids,)
-                )
-                deleted_count = res.rowcount or 0
-            if self._current_session_id in session_ids:
-                self._current_session_id = None
-                self._session_source = None
-            logger.info("Deleted %d sessions", deleted_count)
-            return deleted_count
+                deleted, _ = self.delete_sessions_audited(conn, session_ids, "cockpit")
         except psycopg.Error as e:
-            logger.error("Could not batch delete sessions: %s", e)
-            return 0
-
-    def clear_all_sessions(self) -> bool:
-        """Truncates all sessions and telemetry, resetting identity sequence."""
-        if self.read_only or not self.is_write_enabled():
-            return False
-        try:
-            with self._get_connection(read_only=False) as conn:
-                conn.execute("TRUNCATE TABLE telemetry_log, vehicle_session RESTART IDENTITY CASCADE")
+            logger.error("Could not delete sessions: %s", e)
+            return None
+        if session_ids is None or self._current_session_id in session_ids:
             self._current_session_id = None
             self._session_source = None
-            logger.info("Cleared all vehicle sessions and telemetry logs")
-            return True
-        except psycopg.Error as e:
-            logger.error("Could not clear all sessions: %s", e)
-            return False
+        return deleted
+
+    def delete_session(self, session_id: int) -> bool:
+        """Deletes a session and cascades to its telemetry logs."""
+        return bool(self.delete_sessions([session_id]))
+
+    def clear_all_sessions(self) -> bool:
+        """Deletes all sessions and telemetry."""
+        return self.delete_sessions(None) is not None
 
     # -----------------------------------------------------------------
     # Telemetry writing (TELEMETRY_LOG)

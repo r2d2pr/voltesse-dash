@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 from collections import deque
@@ -31,6 +32,12 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 from .simulator import live_metrics, live_temperature_history
+
+# Repo root, so session deletes share the one implementation in src/database.py.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.database import DatabaseManager  # noqa: E402
+
+DELETE_ALL_CONFIRMATION = 'DELETE ALL SESSIONS'
 
 HASHER = PasswordHasher()  # Argon2id, unique cryptographic salt per password
 DUMMY_HASH = HASHER.hash(secrets.token_urlsafe(32))
@@ -61,6 +68,10 @@ class SetDriver(BaseModel):
 
 class BatchDelete(BaseModel):
     session_ids: list[int] = Field(default_factory=list)
+
+
+class DeleteAll(BaseModel):
+    confirm: str = ''
 
 
 def connect(settings):
@@ -230,6 +241,13 @@ def create_app(settings: Settings | None = None):
         return user
 
     User = Annotated[dict, Depends(current_user)]
+
+    def current_admin(user: User):
+        if user['role'] != 'ADMIN':
+            raise HTTPException(403, 'Admin access required.')
+        return user
+
+    Admin = Annotated[dict, Depends(current_admin)]
 
     @app.get('/api/health')
     def health():
@@ -524,28 +542,33 @@ def create_app(settings: Settings | None = None):
 
         return {"ok": True, "driver_identifier": name, "session_id": sid}
 
-    @app.delete('/api/sessions/{session_id}')
-    def delete_single_session(session_id: int, user: User):
+    def audited_delete(user, session_ids, backup_id=None):
         with connect(settings) as conn:
-            res = conn.execute("DELETE FROM vehicle_session WHERE session_id = %s", (session_id,))
-            if (res.rowcount or 0) == 0:
-                raise HTTPException(404, "Session not found.")
-        return {"ok": True, "deleted": session_id}
+            return DatabaseManager.delete_sessions_audited(
+                conn, session_ids, user['username'], user['technician_id'], backup_id)
+
+    @app.delete('/api/sessions/{session_id}')
+    def delete_single_session(session_id: int, user: Admin):
+        deleted, rows = audited_delete(user, [session_id])
+        if not deleted:
+            raise HTTPException(404, "Session not found.")
+        return {"ok": True, "deleted": session_id, "telemetry_rows_deleted": rows}
 
     @app.post('/api/sessions/delete')
-    def delete_multiple_sessions(body: BatchDelete, user: User):
+    def delete_multiple_sessions(body: BatchDelete, user: Admin):
         if not body.session_ids:
             return {"ok": True, "deleted_count": 0}
-        with connect(settings) as conn:
-            res = conn.execute("DELETE FROM vehicle_session WHERE session_id = ANY(%s)", (body.session_ids,))
-            deleted_count = res.rowcount or 0
-        return {"ok": True, "deleted_count": deleted_count}
+        backup_id = run_backup(user)
+        deleted, rows = audited_delete(user, body.session_ids, backup_id)
+        return {"ok": True, "deleted_count": deleted, "telemetry_rows_deleted": rows, "backup_id": backup_id}
 
     @app.post('/api/sessions/delete-all')
-    def delete_all_sessions(user: User):
-        with connect(settings) as conn:
-            conn.execute("TRUNCATE TABLE telemetry_log, vehicle_session RESTART IDENTITY CASCADE")
-        return {"ok": True, "message": "All vehicle sessions and telemetry logs wiped."}
+    def delete_all_sessions(body: DeleteAll, user: Admin):
+        if body.confirm != DELETE_ALL_CONFIRMATION:
+            raise HTTPException(400, f'Send {{"confirm": "{DELETE_ALL_CONFIRMATION}"}} to delete every session.')
+        backup_id = run_backup(user)
+        deleted, rows = audited_delete(user, None, backup_id)
+        return {"ok": True, "deleted_count": deleted, "telemetry_rows_deleted": rows, "backup_id": backup_id}
 
     @app.get('/api/sessions/{session_id}/diagnostics')
     def diagnostics(session_id: int, user: User):
@@ -580,8 +603,11 @@ def create_app(settings: Settings | None = None):
 
     @app.post('/api/backups', status_code=201)
     def backup(user: User):
+        return {'backup_id': run_backup(user), 'backup_status': 'SUCCESS'}
+
+    def run_backup(user):
+        """Runs pg_dump and logs it in backup_log. Raises HTTPException unless it succeeded."""
         directory = settings.backup_dir
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with connect(settings) as conn:
             # Separate connection held for the duration: serialize resource-heavy backups.
             if not conn.execute('SELECT pg_try_advisory_lock(947261) AS locked').fetchone()['locked']:
@@ -591,6 +617,7 @@ def create_app(settings: Settings | None = None):
             conn.commit()
             path = None
             try:
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 fd, name = tempfile.mkstemp(prefix=f'voltesse_{backup_id}_', suffix='.dump', dir=directory)
                 os.close(fd)  # mkstemp uses 0600 permissions
                 path = Path(name)
@@ -615,7 +642,7 @@ def create_app(settings: Settings | None = None):
                 raise HTTPException(503, 'Backup failed. Check pg_dump installation and database connectivity on the backend host.')
             finally:
                 conn.execute('SELECT pg_advisory_unlock(947261)')
-        return {'backup_id': backup_id, 'backup_status': 'SUCCESS'}
+        return backup_id
 
     dist = os.getenv('WEB_DIST')
     if dist:

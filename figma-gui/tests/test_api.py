@@ -44,8 +44,8 @@ def setup(tmp_path,monkeypatch):
     client.close()
     with psycopg.connect(url,autocommit=True) as conn: conn.execute(f'DROP SCHEMA {schema} CASCADE')
 
-def sign_in(client,password):
-    r=client.post('/api/auth/login',json={'username':'tech@example.test','password':password})
+def sign_in(client,password,username='tech@example.test'):
+    r=client.post('/api/auth/login',json={'username':username,'password':password})
     assert r.status_code==200,r.text
     client.headers['X-CSRF-Token']=r.json()['csrf_token']
     return r
@@ -191,3 +191,94 @@ def test_deleted_account_blocks_existing_session(setup):
     sign_in(client,password)
     with connect(settings) as conn: conn.execute("DELETE FROM technician_user WHERE username='tech@example.test'")
     assert client.get('/api/live').status_code==401
+
+def fake_dump(args,**kwargs):
+    Path(args[-1]).write_bytes(b'test only')
+
+def two_sessions(settings):
+    with connect(settings) as conn:
+        ids=[conn.execute("INSERT INTO vehicle_session(status) VALUES ('COMPLETED') RETURNING session_id").fetchone()['session_id'] for _ in range(2)]
+        for sid in ids:
+            conn.execute('INSERT INTO telemetry_log(session_id,"timestamp",speed_mph) SELECT %s,now(),g FROM generate_series(1,3) g',(sid,))
+    return ids
+
+def counts(settings):
+    with connect(settings) as conn:
+        return (conn.execute('SELECT count(*) AS n FROM vehicle_session').fetchone()['n'],
+                conn.execute('SELECT count(*) AS n FROM telemetry_log').fetchone()['n'],
+                conn.execute('SELECT count(*) AS n FROM deletion_audit').fetchone()['n'])
+
+def admin_client(settings,password):
+    create_user(settings,'admin@example.test','Test Admin','ADMIN',password)
+    client=TestClient(create_app(settings),headers=HEADERS)
+    sign_in(client,password,'admin@example.test')
+    return client
+
+def test_technician_cannot_delete(setup):
+    settings,client,password=setup
+    s1,s2=two_sessions(settings)
+    sign_in(client,password)
+    assert client.delete(f'/api/sessions/{s1}').status_code==403
+    assert client.post('/api/sessions/delete',json={'session_ids':[s1,s2]}).status_code==403
+    assert client.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==403
+    assert counts(settings)==(2,6,0)
+
+def test_delete_all_requires_confirmation(setup,monkeypatch):
+    settings,_,password=setup
+    two_sessions(settings)
+    monkeypatch.setattr(subprocess,'run',fake_dump)
+    admin=admin_client(settings,password)
+    assert admin.post('/api/sessions/delete-all').status_code==422
+    assert admin.post('/api/sessions/delete-all',json={'confirm':'yes'}).status_code==400
+    assert counts(settings)==(2,6,0)
+
+def test_delete_all_backs_up_and_audits(setup,monkeypatch):
+    settings,_,password=setup
+    ids=two_sessions(settings)
+    monkeypatch.setattr(subprocess,'run',fake_dump)
+    admin=admin_client(settings,password)
+    r=admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'})
+    assert r.status_code==200 and r.json()['deleted_count']==2 and r.json()['telemetry_rows_deleted']==6
+    assert counts(settings)==(0,0,1)
+    with connect(settings) as conn:
+        audit=conn.execute('SELECT * FROM deletion_audit').fetchone()
+        backup=conn.execute('SELECT * FROM backup_log WHERE backup_id=%s',(audit['backup_id'],)).fetchone()
+    assert audit['username']=='admin@example.test' and audit['action']=='DELETE_ALL'
+    assert audit['session_ids']==ids and audit['sessions_deleted']==2 and audit['telemetry_rows_deleted']==6
+    assert backup['backup_status']=='SUCCESS'
+
+def test_batch_and_single_delete_audit(setup,monkeypatch):
+    settings,_,password=setup
+    s1,s2=two_sessions(settings)
+    s3,_=two_sessions(settings)
+    monkeypatch.setattr(subprocess,'run',fake_dump)
+    admin=admin_client(settings,password)
+    r=admin.post('/api/sessions/delete',json={'session_ids':[s1,s2,999999]})
+    assert r.json()['deleted_count']==2 and r.json()['telemetry_rows_deleted']==6 and r.json()['backup_id']
+    assert admin.delete(f'/api/sessions/{s3}').status_code==200
+    assert admin.delete('/api/sessions/999999').status_code==404
+    assert counts(settings)==(1,3,2)
+    with connect(settings) as conn:
+        rows=conn.execute('SELECT action,session_ids,backup_id FROM deletion_audit ORDER BY audit_id').fetchall()
+    assert rows[0]['action']=='DELETE_BATCH' and rows[0]['session_ids']==[s1,s2] and rows[0]['backup_id']
+    assert rows[1]=={'action':'DELETE_ONE','session_ids':[s3],'backup_id':None}
+
+def test_failed_backup_blocks_delete(setup,monkeypatch):
+    settings,_,password=setup
+    s1,s2=two_sessions(settings)
+    def fail(*args,**kwargs): raise subprocess.CalledProcessError(1,'pg_dump')
+    monkeypatch.setattr(subprocess,'run',fail)
+    admin=admin_client(settings,password)
+    assert admin.post('/api/sessions/delete',json={'session_ids':[s1,s2]}).status_code==503
+    assert admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==503
+    assert counts(settings)==(2,6,0)
+
+def test_unusable_backup_folder_blocks_delete(setup):
+    settings,_,password=setup
+    two_sessions(settings)
+    bad=replace(settings,backup_dir=Path('/dev/null/backups'))
+    create_user(settings,'admin@example.test','Test Admin','ADMIN',password)
+    admin=TestClient(create_app(bad),headers=HEADERS)
+    sign_in(admin,password,'admin@example.test')
+    assert admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==503
+    assert counts(settings)==(2,6,0)
