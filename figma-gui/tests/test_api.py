@@ -282,3 +282,25 @@ def test_unusable_backup_folder_blocks_delete(setup):
     sign_in(admin,password,'admin@example.test')
     assert admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==503
     assert counts(settings)==(2,6,0)
+
+def test_live_stream_requires_login_and_trusted_origin(setup):
+    from fastapi import WebSocketDisconnect
+    _,client,password=setup
+    with pytest.raises(WebSocketDisconnect):  # no login cookie
+        with client.websocket_connect('/api/ws/telemetry'): pass
+    sign_in(client,password)
+    with pytest.raises(WebSocketDisconnect):  # signed in, but opened by another website
+        with client.websocket_connect('/api/ws/telemetry',headers={'Origin':'https://evil.example'}): pass
+    with client.websocket_connect('/api/ws/telemetry'): pass  # signed in from the app: accepted
+
+def test_logout_closes_live_stream(setup):
+    from fastapi import WebSocketDisconnect
+    _,client,password=setup
+    with client:  # one event loop for the stream and the logout request
+        sign_in(client,password)
+        with client.websocket_connect('/api/ws/telemetry') as ws:
+            assert client.post('/api/auth/logout').status_code==200
+            with pytest.raises(WebSocketDisconnect) as closed: ws.receive_text()
+            assert closed.value.code==1008
+        with pytest.raises(WebSocketDisconnect):  # the old login can't reopen it
+            with client.websocket_connect('/api/ws/telemetry'): pass
