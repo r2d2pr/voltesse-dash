@@ -186,6 +186,34 @@ def test_real_pg_dump(setup):
     sign_in(client,password)
     assert client.post('/api/backups').status_code==201
 
+def test_backup_restores_and_matches(setup,tmp_path):
+    if not all(shutil.which(t) for t in ('pg_dump','pg_restore','psql')): pytest.skip('Requires PostgreSQL client tools.')
+    settings,client,password=setup
+    two_sessions(settings)
+    sign_in(client,password)
+    assert client.post('/api/backups').status_code==201
+    dump=next(settings.backup_dir.glob('*.dump'))
+    scripts=Path(__file__).resolve().parents[2]/'db'/'scripts'
+    url=os.environ['TEST_DATABASE_URL']
+    source=conninfo_to_dict(url)['dbname']
+    target='voltesse_restore_'+uuid4().hex[:8]
+    run=lambda *a: subprocess.run([str(scripts/a[0]),*a[1:]],env=os.environ|{'DATABASE_URL':url},capture_output=True,text=True)
+    try:
+        r=run('restore.sh',str(dump),target)
+        assert r.returncode==0,r.stderr
+        r=run('compare.sh',source,target)
+        assert r.returncode==0 and 'tables match' in r.stdout,r.stdout+r.stderr
+        assert run('restore.sh',str(dump),target).returncode==1   # target now has tables
+        assert run('restore.sh',str(dump),source).returncode==1   # never the configured database
+        bad=tmp_path/'bad.dump'; bad.write_bytes(b'not a backup')
+        assert run('restore.sh',str(bad),target+'x').returncode==1
+        with connect(settings) as conn: conn.execute('DELETE FROM telemetry_log WHERE session_id=(SELECT min(session_id) FROM vehicle_session)')
+        assert run('compare.sh',source,target).returncode==1      # a real difference is reported
+    finally:
+        with psycopg.connect(url,autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE IF EXISTS {target}')
+            conn.execute(f'DROP DATABASE IF EXISTS {target}x')
+
 def test_deleted_account_blocks_existing_session(setup):
     settings,client,password=setup
     sign_in(client,password)

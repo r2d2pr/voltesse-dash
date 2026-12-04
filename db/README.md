@@ -8,7 +8,7 @@ The schema follows the SRS (Activity 4.3, v1.1, section 3.4 Logical Database Req
 | `schema.sql` | Tables, indexes, retention function and technician metric views. The app runs it automatically at startup (it is safe to run repeatedly). |
 | `seed.sql` | Fake sample data (3 sessions, 1800 readings) for trying queries. |
 | `docker-compose.yml`, `.env.example` | Local PostgreSQL in Docker. |
-| `scripts/` | `seed.sh`, `backup.sh`, `migrate_to_pi.sh`. |
+| `scripts/` | `seed.sh`, `backup.sh`, `migrate_to_pi.sh`, `restore.sh` (backup into a new, empty database), `compare.sh` (row counts and checksums of two databases). |
 
 ## Tables (from the SRS)
 
