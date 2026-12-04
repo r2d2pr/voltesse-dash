@@ -2,6 +2,7 @@
 
 Schema, sample data and tools for the Voltesse Dash PostgreSQL database.
 The schema follows the SRS (Activity 4.3, v1.1, section 3.4 Logical Database Requirements).
+Database fixes done and planned: see [FIXES.md](FIXES.md).
 
 | File | Purpose |
 |------|---------|
