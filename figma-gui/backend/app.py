@@ -195,7 +195,7 @@ def create_app(settings: Settings | None = None):
             origin = request.headers.get('origin')
             host = request.headers.get('host')
             is_same_host = bool(origin and host and (origin == f'http://{host}' or origin == f'https://{host}'))
-            if not is_same_host and '*' not in settings.origins and (origin and origin not in settings.origins):
+            if not is_same_host and (origin and origin not in settings.origins):
                 return JSONResponse({'detail': 'Untrusted request origin.'}, status_code=403)
             if request.headers.get('x-requested-with') != 'VoltesseGUI':
                 return JSONResponse({'detail': 'Missing application request header.'}, status_code=403)

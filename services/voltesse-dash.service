@@ -1,7 +1,7 @@
 [Unit]
 Description=Voltesse Dashboard
-Wants=seatd.service
-After=network-online.target seatd.service
+Wants=seatd.service postgresql.service
+After=network-online.target seatd.service postgresql.service
 
 [Service]
 Type=simple
@@ -14,7 +14,9 @@ Environment="QT_QPA_PLATFORM=wayland"
 Environment="QT_AUTO_SCREEN_SCALE_FACTOR=0"
 Environment="QT_ENABLE_HIGHDPI_SCALING=0"
 Environment="QT_SCALE_FACTOR=1.0"
-Environment="VOLTESSE_DB_URL=postgresql://voltesse:voltesse@localhost:5432/voltesse_dash"
+# VOLTESSE_DB_URL (with the password) lives outside git; see voltesse-dash.env.example.
+# The leading "-" lets the driver display start even if the file is missing (logging is then off).
+EnvironmentFile=-/etc/voltesse/dash.env
 # Fullscreen kiosk launch via Cage Wayland compositor with explicit 800x480 resolution
 ExecStart=/usr/bin/cage -s -- /home/admin/voltesse-dash/venv/bin/python main.py --mode TEST --screen DSI-1 --geometry 800x480
 #ExecStart=/usr/bin/cage -s -- /home/admin/voltesse-dash/venv/bin/python main.py --screen DSI-1 --geometry 800x480

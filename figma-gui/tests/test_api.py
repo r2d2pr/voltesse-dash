@@ -282,3 +282,11 @@ def test_unusable_backup_folder_blocks_delete(setup):
     sign_in(admin,password,'admin@example.test')
     assert admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==503
     assert counts(settings)==(2,6,0)
+
+def test_wildcard_origin_is_refused(monkeypatch):
+    monkeypatch.setenv('AUTH_SECRET',secrets.token_urlsafe(48))
+    monkeypatch.setenv('DATABASE_URL','postgresql://user@localhost/db')
+    monkeypatch.setenv('ALLOWED_ORIGINS','https://pi.example,*')
+    with pytest.raises(RuntimeError,match='exact origins'): Settings.from_env()
+    monkeypatch.setenv('ALLOWED_ORIGINS','https://pi.example')
+    assert Settings.from_env().origins==('https://pi.example',)

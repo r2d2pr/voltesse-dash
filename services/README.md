@@ -9,6 +9,13 @@ Systemd service unit definitions for running the Voltesse Cockpit and Technician
 ## Installation on Raspberry Pi
 
 ```bash
+# 0. Database settings for the cockpit live outside git. Create the file once,
+#    then put the real password in it (never commit it):
+sudo install -d -m 755 /etc/voltesse
+sudo install -m 600 services/voltesse-dash.env.example /etc/voltesse/dash.env
+sudo nano /etc/voltesse/dash.env
+#    The technician portal reads its settings from figma-gui/.env (see figma-gui/.env.example).
+
 # 1. Copy service files to systemd directory
 sudo cp services/voltesse-dash.service /etc/systemd/system/
 sudo cp services/voltesse-figma-gui.service /etc/systemd/system/

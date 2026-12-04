@@ -32,6 +32,8 @@ class Settings:
         if not 1 <= minutes <= 120:
             raise RuntimeError('SESSION_MINUTES must be between 1 and 120.')
         backup = Path(os.getenv('BACKUP_DIR', 'backups'))
+        origins = tuple(s.strip() for s in os.getenv('ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173').split(',') if s.strip())
+        if '*' in origins:
+            raise RuntimeError('ALLOWED_ORIGINS must list exact origins; "*" would let any website send requests.')
         return cls(url, secret, os.getenv('COOKIE_SECURE', 'true').lower() == 'true',
-                   tuple(s.strip() for s in os.getenv('ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173').split(',') if s.strip()),
-                   mode, minutes, backup if backup.is_absolute() else ROOT / backup)
+                   origins, mode, minutes, backup if backup.is_absolute() else ROOT / backup)
