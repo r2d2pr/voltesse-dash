@@ -105,19 +105,29 @@ def create_app(settings: Settings | None = None):
     latest_live: dict | None = None
     last_udp_time: float = 0.0
     trace_ring_buffer: deque = deque(maxlen=60)
-    active_websockets: set[WebSocket] = set()
+    # Open live streams -> (login token id, login expiry). Logout and expiry end them.
+    active_websockets: dict[WebSocket, tuple[str, datetime]] = {}
+
+    async def close_websockets(token_id: str | None = None):
+        now = datetime.now(timezone.utc)
+        for ws, (tid, expires) in list(active_websockets.items()):
+            if tid == token_id or expires <= now:
+                active_websockets.pop(ws, None)
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
 
     async def broadcast_ws(frame_dict: dict):
         if not active_websockets:
             return
+        await close_websockets()  # drop streams whose login expired
         payload = json.dumps(frame_dict)
-        dead = set()
         for ws in list(active_websockets):
             try:
                 await ws.send_text(payload)
             except Exception:
-                dead.add(ws)
-        active_websockets.difference_update(dead)
+                active_websockets.pop(ws, None)
 
     def on_udp_frame(frame: dict):
         nonlocal latest_live, last_udp_time
@@ -189,13 +199,16 @@ def create_app(settings: Settings | None = None):
     app = FastAPI(title='Voltesse Technician API', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
 
+    def origin_allowed(headers):
+        origin = headers.get('origin')
+        host = headers.get('host')
+        is_same_host = bool(origin and host and (origin == f'http://{host}' or origin == f'https://{host}'))
+        return is_same_host or '*' in settings.origins or not origin or origin in settings.origins
+
     @app.middleware('http')
     async def security_headers(request, call_next):
         if request.method not in ('GET', 'HEAD', 'OPTIONS') and request.url.path.startswith('/api/'):
-            origin = request.headers.get('origin')
-            host = request.headers.get('host')
-            is_same_host = bool(origin and host and (origin == f'http://{host}' or origin == f'https://{host}'))
-            if not is_same_host and '*' not in settings.origins and (origin and origin not in settings.origins):
+            if not origin_allowed(request.headers):
                 return JSONResponse({'detail': 'Untrusted request origin.'}, status_code=403)
             if request.headers.get('x-requested-with') != 'VoltesseGUI':
                 return JSONResponse({'detail': 'Missing application request header.'}, status_code=403)
@@ -214,9 +227,10 @@ def create_app(settings: Settings | None = None):
         # Never leak DSNs, SQL, or credentials to a browser.
         return JSONResponse({'detail': 'Database unavailable. Check backend configuration.'}, status_code=503)
 
-    def current_user(request: Request):
+    def session_user(cookie: str):
+        """The signed-in user for a login cookie. Raises 401/403 otherwise."""
         try:
-            claims = jwt.decode(request.cookies.get(COOKIE, ''), settings.secret,
+            claims = jwt.decode(cookie, settings.secret,
                                 algorithms=['HS256'], issuer=ISSUER, audience='technician-gui',
                                 options={'require': ['exp', 'iat', 'jti', 'sub']})
             uid = int(claims['sub'])
@@ -226,7 +240,7 @@ def create_app(settings: Settings | None = None):
         except (jwt.PyJWTError, ValueError, TypeError):
             raise HTTPException(401, 'Please sign in.')
         with connect(settings) as conn:
-            user = conn.execute('''SELECT u.technician_id, u.username, u.name, u.role
+            user = conn.execute('''SELECT u.technician_id, u.username, u.name, u.role, s.expires_at
                 FROM web_auth_session s JOIN technician_user u USING (technician_id)
                 WHERE s.token_hash=%s AND s.technician_id=%s AND s.expires_at > now()''',
                 (digest(token_id), uid)).fetchone()
@@ -234,6 +248,12 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(401, 'Session expired. Please sign in.')
         if user['role'] not in ('ADMIN', 'TECHNICIAN'):
             raise HTTPException(403, 'Technician access required.')
+        user['token_id'] = token_id
+        return user
+
+    def current_user(request: Request):
+        user = session_user(request.cookies.get(COOKIE, ''))
+        token_id = user['token_id']
         if request.method not in ('GET', 'HEAD'):
             if not hmac.compare_digest(request.headers.get('x-csrf-token', ''), csrf_for(settings, token_id)):
                 raise HTTPException(403, 'Invalid request token.')
@@ -310,9 +330,12 @@ def create_app(settings: Settings | None = None):
         return {k: user[k] for k in ('username', 'name', 'role')} | {'csrf_token': csrf_for(settings, user['token_id'])}
 
     @app.post('/api/auth/logout')
-    def logout(response: Response, user: User):
-        with connect(settings) as conn:
-            conn.execute('DELETE FROM web_auth_session WHERE token_hash=%s', (digest(user['token_id']),))
+    async def logout(response: Response, user: User):
+        def end_session():
+            with connect(settings) as conn:
+                conn.execute('DELETE FROM web_auth_session WHERE token_hash=%s', (digest(user['token_id']),))
+        await asyncio.to_thread(end_session)
+        await close_websockets(user['token_id'])  # live streams opened with this login stop too
         response.delete_cookie(COOKIE, path='/api', secure=settings.secure, httponly=True, samesite='strict')
         return {'ok': True}
 
@@ -349,8 +372,18 @@ def create_app(settings: Settings | None = None):
 
     @app.websocket('/api/ws/telemetry')
     async def ws_telemetry(websocket: WebSocket):
+        # Depends() and the http middleware don't run for WebSockets: check origin and login here.
+        # Refusing before accept() answers the handshake with 403, so no data is ever sent.
+        if not origin_allowed(websocket.headers):
+            await websocket.close(code=1008)
+            return
+        try:
+            user = await asyncio.to_thread(session_user, websocket.cookies.get(COOKIE, ''))
+        except HTTPException:
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
-        active_websockets.add(websocket)
+        active_websockets[websocket] = (user['token_id'], user['expires_at'])
         now = time.time()
         if latest_live and (now - last_udp_time) <= 3.0:
             mot_temp_f = latest_live.get("motor_temp_f", latest_live.get("temperature", 0.0))
@@ -395,7 +428,7 @@ def create_app(settings: Settings | None = None):
         except WebSocketDisconnect:
             pass
         finally:
-            active_websockets.discard(websocket)
+            active_websockets.pop(websocket, None)
 
     @app.get('/api/live')
     def live(user: User, t: int = Query(default=30, ge=0, le=120)):
