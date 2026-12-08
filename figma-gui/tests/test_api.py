@@ -186,6 +186,34 @@ def test_real_pg_dump(setup):
     sign_in(client,password)
     assert client.post('/api/backups').status_code==201
 
+def test_backup_restores_and_matches(setup,tmp_path):
+    if not all(shutil.which(t) for t in ('pg_dump','pg_restore','psql')): pytest.skip('Requires PostgreSQL client tools.')
+    settings,client,password=setup
+    two_sessions(settings)
+    sign_in(client,password)
+    assert client.post('/api/backups').status_code==201
+    dump=next(settings.backup_dir.glob('*.dump'))
+    scripts=Path(__file__).resolve().parents[2]/'db'/'scripts'
+    url=os.environ['TEST_DATABASE_URL']
+    source=conninfo_to_dict(url)['dbname']
+    target='voltesse_restore_'+uuid4().hex[:8]
+    run=lambda *a: subprocess.run([str(scripts/a[0]),*a[1:]],env=os.environ|{'DATABASE_URL':url},capture_output=True,text=True)
+    try:
+        r=run('restore.sh',str(dump),target)
+        assert r.returncode==0,r.stderr
+        r=run('compare.sh',source,target)
+        assert r.returncode==0 and 'tables match' in r.stdout,r.stdout+r.stderr
+        assert run('restore.sh',str(dump),target).returncode==1   # target now has tables
+        assert run('restore.sh',str(dump),source).returncode==1   # never the configured database
+        bad=tmp_path/'bad.dump'; bad.write_bytes(b'not a backup')
+        assert run('restore.sh',str(bad),target+'x').returncode==1
+        with connect(settings) as conn: conn.execute('DELETE FROM telemetry_log WHERE session_id=(SELECT min(session_id) FROM vehicle_session)')
+        assert run('compare.sh',source,target).returncode==1      # a real difference is reported
+    finally:
+        with psycopg.connect(url,autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE IF EXISTS {target}')
+            conn.execute(f'DROP DATABASE IF EXISTS {target}x')
+
 def test_deleted_account_blocks_existing_session(setup):
     settings,client,password=setup
     sign_in(client,password)
@@ -282,3 +310,25 @@ def test_unusable_backup_folder_blocks_delete(setup):
     sign_in(admin,password,'admin@example.test')
     assert admin.post('/api/sessions/delete-all',json={'confirm':'DELETE ALL SESSIONS'}).status_code==503
     assert counts(settings)==(2,6,0)
+
+def test_live_stream_requires_login_and_trusted_origin(setup):
+    from fastapi import WebSocketDisconnect
+    _,client,password=setup
+    with pytest.raises(WebSocketDisconnect):  # no login cookie
+        with client.websocket_connect('/api/ws/telemetry'): pass
+    sign_in(client,password)
+    with pytest.raises(WebSocketDisconnect):  # signed in, but opened by another website
+        with client.websocket_connect('/api/ws/telemetry',headers={'Origin':'https://evil.example'}): pass
+    with client.websocket_connect('/api/ws/telemetry'): pass  # signed in from the app: accepted
+
+def test_logout_closes_live_stream(setup):
+    from fastapi import WebSocketDisconnect
+    _,client,password=setup
+    with client:  # one event loop for the stream and the logout request
+        sign_in(client,password)
+        with client.websocket_connect('/api/ws/telemetry') as ws:
+            assert client.post('/api/auth/logout').status_code==200
+            with pytest.raises(WebSocketDisconnect) as closed: ws.receive_text()
+            assert closed.value.code==1008
+        with pytest.raises(WebSocketDisconnect):  # the old login can't reopen it
+            with client.websocket_connect('/api/ws/telemetry'): pass
