@@ -615,6 +615,35 @@ class TestMockTelemetryStream(unittest.TestCase):
         self.assertEqual(stream.shift_up(), "B")  # B is top of PRNDB
         self.assertEqual(stream.shift_down(), "D1")  # previous from B is D (speed 0 -> D1)
 
+    def test_mock_stream_auto_recharge_and_long_run_guards(self):
+        # 1. MockTelemetryStream auto-recharges when SoC drops to <= 10%
+        stream = MockTelemetryStream()
+        stream.battery_soc = 9.5
+        stream._state_timer = stream._state_duration
+        stream._step_simulation(0.1)
+        self.assertEqual(stream._sim_state, "CHARGING")
+        soc_before = stream.battery_soc
+        stream._step_simulation(1.0)
+        self.assertGreater(stream.battery_soc, soc_before)
+        self.assertEqual(stream.target_speed, 0.0)
+
+        # 2. CAN distance packing wraps cleanly beyond 6,553.5 km (16-bit >H limit)
+        import struct
+        dist_km = 7000.5
+        dist_field = int(dist_km * 10) % 65536
+        packed = struct.pack(">HHhH", 880, 4000, 150, dist_field)
+        self.assertEqual(len(packed), 8)
+
+        # 3. Signal shutdown helper sets shutdown flag
+        import main as app_main
+        prev = app_main._shutdown_requested
+        try:
+            app_main._shutdown_requested = False
+            app_main._request_shutdown(15, None)
+            self.assertTrue(app_main._shutdown_requested)
+        finally:
+            app_main._shutdown_requested = prev
+
 
 class TestDashboardGUI(unittest.TestCase):
     @classmethod

@@ -1,8 +1,8 @@
-# Voltesse Dash ⚡ v6.2.0
+# Voltesse Dash ⚡ v6.2.1
 
 > **Authenticated Figma Technician Interface:** See [figma-gui/README.md](figma-gui/README.md) for the React/Vite laptop GUI, FastAPI backend, local setup, and [Figma handoff](figma-gui/FIGMA_HANDOFF.md).
 
-[![Version](https://img.shields.io/badge/version-6.2.0-00F5A0.svg)](https://github.com/r2d2pr/voltesse-dash)
+[![Version](https://img.shields.io/badge/version-6.2.1-00F5A0.svg)](https://github.com/r2d2pr/voltesse-dash)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![GUI](https://img.shields.io/badge/PyQt-6-green.svg)](https://riverbankcomputing.com/software/pyqt/)
 [![Web](https://img.shields.io/badge/FastAPI%20%7C%20React%2019-20Hz%20F1%20Push-00F5D4.svg)](figma-gui/)
@@ -11,6 +11,27 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A modern automotive digital cockpit, web-based technician admin portal, and local telemetry logging engine for embedded displays, including Raspberry Pi, and EV powertrains. Version 6.2.0 introduces dedicated F4 OBD-II mode with a native C SocketCAN poller, authenticated and origin-checked live WebSocket telemetry streaming, admin-only audited session deletion with mandatory pre-delete backups, and PostgreSQL backup restore/comparison tooling. Built with **Python**, **PyQt6**, **FastAPI**, **React 19**, **python-can**, and **PostgreSQL**.
+
+---
+
+## What's New in Version 6.2.1 🏁
+
+- 🛑 **Clean `systemctl` Session Close & `INTERRUPTED` Summary Backfill**:
+  - Added `socket.socketpair()` + `signal.set_wakeup_fd()` + `QSocketNotifier` (with 100 ms `QTimer` fallback) in `main.py` for `SIGTERM`/`SIGINT`/`SIGHUP`, idempotent `shutdown()`, and `avg_speed` tracking.
+  - Added `ExecStop` in `services/voltesse-dash.service` to signal the Python child before `cage` tears down Wayland, preventing premature `The Wayland connection broke` aborts and ensuring sessions close as `COMPLETED` with full summary metrics.
+  - `DatabaseManager.start_session()` now backfills `end_soc_percent`, `max_speed_mph`, `avg_speed_mph`, and `total_distance_km` from `telemetry_log` when recovering crashed `ACTIVE` sessions as `INTERRUPTED`.
+- 📈 **Full-Session Diagnostics Downsampling & Query Scaling**:
+  - `GET /api/sessions/{session_id}/diagnostics` replaces `LIMIT 2000` on `v_battery_over_distance` and `v_temperature_over_time` with SQL bucket downsampling (`max_series_points = 1500`), spanning 0%–100% of multi-hour/multi-day sessions.
+  - `GET /api/sessions` uses `WITH top_sessions ... LEFT JOIN LATERAL` to compute `max_temp` and `sample_count` only for the newest 100 sessions instead of scanning all of `telemetry_log`.
+- 💾 **Multi-Day Storage, Streaming Exports & Backup Hardening**:
+  - Added hourly background retention pruning in `main.py` (`--keep-sessions > 0`) and `VACUUM ANALYZE` after pruning or bulk deletes (`>= 1000` rows).
+  - Streamed `export_session_to_csv()` and `export_session_to_json()` in 2,000-row chunks via server-side cursors instead of `fetchall()`.
+  - Raised `pg_dump` timeout to `600s` and pruned `backup_dir` to the 5 newest `.dump` files.
+- ⚙️ **Cockpit, Source & WebSocket Long-Run Stability**:
+  - Guarded `setStyleSheet()` calls in `src/dashboard_gui.py` `update_telemetry` to eliminate 20 Hz CSS re-parsing churn.
+  - Drained `native/obd_poller` `stderr` pipe in a daemon thread (`src/obd_bus_source.py`) to prevent 64 KB pipe deadlocks.
+  - Wrapped 16-bit `>H` odometer packing (`% 65536`) in `CANMockTransmitter` and added `CHARGING` auto-recharge (`<= 10% -> 90%`) in `MockTelemetryStream` and `CANMockTransmitter`.
+  - Skipped idle WebSocket payload/task creation when `active_websockets` is empty (`figma-gui/backend/app.py`) and fixed `Live` `deadCheck` in `figma-gui/web/src/App.jsx` to measure local receive time instead of comparing Pi vs laptop clocks.
 
 ---
 
@@ -143,7 +164,7 @@ voltesse-dash/
 ├── data/
 │   └── exports/               # Generated CSV & JSON session dumps (auto-created)
 ├── src/
-│   ├── __init__.py            # Package version (v6.2.0)
+│   ├── __init__.py            # Package version (v6.2.1)
 │   ├── can_bus_source.py      # CAN Bus interface, frame decoders, and synchronized mock transmitter
 │   ├── obd_bus_source.py      # Standard OBD-II (SAE J1979) CAN poller & native C bridge (F4 OBD Mode)
 │   ├── obd_diag_widget.py     # Dedicated 6-card OBD-II Live Diagnostics page (F4 OBD Mode)

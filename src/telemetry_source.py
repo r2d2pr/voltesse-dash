@@ -198,6 +198,11 @@ class MockTelemetryStream(QThread):
             target_brake = 15.0
             self.target_speed = 0.0
             self.steering_angle = 0.0
+        elif self._sim_state == "CHARGING":
+            target_throttle = 0.0
+            target_brake = 15.0
+            self.target_speed = 0.0
+            self.steering_angle = 0.0
         else:
             target_throttle = 10.0
             target_brake = 0.0
@@ -224,7 +229,9 @@ class MockTelemetryStream(QThread):
             self.motor_rpm = 0
 
         # Current & Power calculations
-        if self.throttle_pct > 2.0:
+        if self._sim_state == "CHARGING":
+            self.battery_current = -45.0
+        elif self.throttle_pct > 2.0:
             base_draw = (self.throttle_pct / 100.0) * 260.0 * accel_multiplier
             self.battery_current = base_draw + random.uniform(-1.5, 1.5)
         elif self.brake_pct > 2.0 and self.speed_kmh > 5.0:
@@ -239,10 +246,13 @@ class MockTelemetryStream(QThread):
         self.battery_voltage = (nominal_pack_v - 25.0 + soc_factor) - (self.battery_current * internal_resistance)
         self.battery_power_kw = (self.battery_voltage * self.battery_current) / 1000.0
 
-        energy_kwh = (self.battery_power_kw * (dt / 3600.0))
-        pack_capacity_kwh = 60.0
-        soc_delta = (energy_kwh / pack_capacity_kwh) * 100.0
-        self.battery_soc = max(1.0, min(100.0, self.battery_soc - soc_delta))
+        if self._sim_state == "CHARGING":
+            self.battery_soc = min(90.0, self.battery_soc + 5.0 * dt)
+        else:
+            energy_kwh = (self.battery_power_kw * (dt / 3600.0))
+            pack_capacity_kwh = 60.0
+            soc_delta = (energy_kwh / pack_capacity_kwh) * 100.0
+            self.battery_soc = max(1.0, min(100.0, self.battery_soc - soc_delta))
 
         # Thermals
         ambient_temp = 24.0
@@ -272,11 +282,14 @@ class MockTelemetryStream(QThread):
             self.current_gear = f"D{auto_gear}"
 
     def _transition_state(self) -> None:
-        """Cycle through realistic drive phases."""
+        """Cycle through realistic drive phases, auto-recharging when SoC gets low."""
         states = ["ACCELERATING", "CRUISING", "HARD_ACCEL", "COASTING", "REGEN_BRAKING", "STOPPED"]
         weights = [0.30, 0.30, 0.10, 0.12, 0.13, 0.05]
 
-        if self._sim_state == "STOPPED":
+        if self.battery_soc <= 10.0 or (self._sim_state == "CHARGING" and self.battery_soc < 90.0):
+            self._sim_state = "CHARGING"
+            self._state_duration = 2.0
+        elif self._sim_state in ("STOPPED", "CHARGING"):
             self._sim_state = "ACCELERATING"
             self._state_duration = random.uniform(5.0, 9.0)
         elif self.speed_kmh > 120.0:

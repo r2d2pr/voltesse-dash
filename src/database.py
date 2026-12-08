@@ -315,14 +315,36 @@ class DatabaseManager:
         try:
             with self._get_connection(read_only=False) as conn:
                 # A session left ACTIVE by a crash or power loss was interrupted (PR-6).
+                # Backfill end_timestamp and summary metrics from its logged telemetry.
                 conn.execute(
                     """
                     UPDATE vehicle_session s
                     SET status = 'INTERRUPTED',
-                        end_timestamp = COALESCE(
-                            (SELECT max(t."timestamp") FROM telemetry_log t WHERE t.session_id = s.session_id),
-                            s.start_timestamp)
-                    WHERE s.status = 'ACTIVE'
+                        end_timestamp = COALESCE(agg.end_ts, s.start_timestamp),
+                        end_soc_percent = COALESCE(s.end_soc_percent, last_pt.battery_percent),
+                        max_speed_mph = COALESCE(s.max_speed_mph, agg.max_spd),
+                        avg_speed_mph = COALESCE(s.avg_speed_mph, agg.avg_spd),
+                        total_distance_km = COALESCE(s.total_distance_km, agg.max_dist)
+                    FROM (
+                        SELECT s2.session_id,
+                               max(t."timestamp") AS end_ts,
+                               max(t.speed_mph) AS max_spd,
+                               avg(t.speed_mph) AS avg_spd,
+                               max(t.trip_distance_km) AS max_dist
+                        FROM vehicle_session s2
+                        LEFT JOIN telemetry_log t ON t.session_id = s2.session_id
+                        WHERE s2.status = 'ACTIVE'
+                        GROUP BY s2.session_id
+                    ) agg
+                    LEFT JOIN LATERAL (
+                        SELECT t2.battery_percent
+                        FROM telemetry_log t2
+                        WHERE t2.session_id = agg.session_id
+                          AND t2.battery_percent IS NOT NULL
+                        ORDER BY t2."timestamp" DESC
+                        LIMIT 1
+                    ) last_pt ON TRUE
+                    WHERE s.session_id = agg.session_id
                     """
                 )
                 row = conn.execute(
@@ -383,6 +405,21 @@ class DatabaseManager:
         except psycopg.Error as e:
             logger.error("Could not end session %d: %s", session_id, e)
 
+    def vacuum_telemetry(self) -> None:
+        """Reclaims space and updates planner stats after bulk session deletes/pruning."""
+        if self.read_only:
+            return
+        try:
+            with psycopg.connect(
+                self.db_url,
+                autocommit=True,
+                connect_timeout=self.connect_timeout_sec,
+            ) as conn:
+                conn.execute("VACUUM ANALYZE telemetry_log")
+                conn.execute("VACUUM ANALYZE vehicle_session")
+        except psycopg.Error as e:
+            logger.warning("Could not VACUUM telemetry tables: %s", e)
+
     def prune_old_sessions(self, keep_sessions: int = 20, keep_days: int = 0) -> int:
         """
         Session-based retention (SRS PR-4): deletes sessions that are outside the newest
@@ -399,6 +436,7 @@ class DatabaseManager:
             deleted = int(row["deleted"])
             if deleted:
                 logger.info("Retention removed %d old session(s).", deleted)
+                self.vacuum_telemetry()
             return deleted
         except psycopg.Error as e:
             logger.error("Retention pruning failed: %s", e)
@@ -700,26 +738,32 @@ class DatabaseManager:
         return str(self.export_dir / f"{stem}_{int(time.time())}.{extension}")
 
     def export_session_to_csv(self, session_id: int, output_path: Optional[str] = None) -> str:
-        """Exports all telemetry rows for a session to CSV. Returns the output file path."""
+        """Exports all telemetry rows for a session to CSV in chunks. Returns the output file path."""
+        row_count = 0
         with self._get_connection(read_only=True) as conn:
-            cur = conn.execute(
-                'SELECT * FROM telemetry_log WHERE session_id = %s ORDER BY "timestamp" ASC',
-                (session_id,),
-            )
-            rows = cur.fetchall()
-            columns = [col.name for col in cur.description] if cur.description else []
+            with conn.cursor(name=f"export_csv_{session_id}") as cur:
+                cur.itersize = 2000
+                cur.execute(
+                    'SELECT * FROM telemetry_log WHERE session_id = %s ORDER BY "timestamp" ASC',
+                    (session_id,),
+                )
+                first_chunk = cur.fetchmany(2000)
+                if not first_chunk:
+                    raise ValueError(f"No telemetry logs found for session ID {session_id}")
 
-        if not rows:
-            raise ValueError(f"No telemetry logs found for session ID {session_id}")
+                columns = [col.name for col in cur.description] if cur.description else list(first_chunk[0].keys())
+                output_path = self._export_path(output_path, f"session_{session_id}", "csv")
+                with open(output_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(columns)
+                    chunk = first_chunk
+                    while chunk:
+                        for row in chunk:
+                            writer.writerow([_csv_cell(row[c]) for c in columns])
+                            row_count += 1
+                        chunk = cur.fetchmany(2000)
 
-        output_path = self._export_path(output_path, f"session_{session_id}", "csv")
-        with open(output_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(columns)
-            for row in rows:
-                writer.writerow([_csv_cell(row[c]) for c in columns])
-
-        logger.info("Exported session %d (%d rows) to %s", session_id, len(rows), output_path)
+        logger.info("Exported session %d (%d rows) to %s", session_id, row_count, output_path)
         return output_path
 
     def export_session_to_json(
@@ -728,24 +772,39 @@ class DatabaseManager:
         output_path: Optional[str] = None,
         indent: int = 2,
     ) -> str:
-        """Exports session metadata and its telemetry to structured JSON. Returns the file path."""
+        """Exports session metadata and its telemetry to JSON in chunks. Returns the file path."""
+        output_path = self._export_path(output_path, f"session_{session_id}", "json")
         with self._get_connection(read_only=True) as conn:
             session_meta = conn.execute(
                 "SELECT * FROM vehicle_session WHERE session_id = %s", (session_id,)
             ).fetchone() or {"session_id": session_id}
-            logs = conn.execute(
-                'SELECT * FROM telemetry_log WHERE session_id = %s ORDER BY "timestamp" ASC',
-                (session_id,),
-            ).fetchall()
-
-        export_data = {
-            "session": session_meta,
-            "record_count": len(logs),
-            "telemetry": logs,
-        }
-        output_path = self._export_path(output_path, f"session_{session_id}", "json")
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(export_data, f, indent=indent, default=_json_default)
+            record_count = int(
+                conn.execute(
+                    "SELECT count(*) AS n FROM telemetry_log WHERE session_id = %s",
+                    (session_id,),
+                ).fetchone()["n"]
+            )
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write("{\n")
+                f.write(f'  "session": {json.dumps(session_meta, indent=indent, default=_json_default)},\n')
+                f.write(f'  "record_count": {record_count},\n')
+                f.write('  "telemetry": [')
+                first = True
+                with conn.cursor(name=f"export_json_{session_id}") as cur:
+                    cur.itersize = 2000
+                    cur.execute(
+                        'SELECT * FROM telemetry_log WHERE session_id = %s ORDER BY "timestamp" ASC',
+                        (session_id,),
+                    )
+                    while True:
+                        chunk = cur.fetchmany(2000)
+                        if not chunk:
+                            break
+                        for row in chunk:
+                            f.write("\n" if first else ",\n")
+                            first = False
+                            f.write("    " + json.dumps(row, default=_json_default))
+                f.write("\n  ]\n}\n" if not first else "]\n}\n")
 
         logger.info("Exported session %d JSON to %s", session_id, output_path)
         return output_path

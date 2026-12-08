@@ -4248,14 +4248,12 @@ class VoltesseDashboard(QMainWindow):
         display_gear = f"M{gear}" if (trans_mode == "MANUAL" and gear.isdigit()) else gear
         if trans_mode == "MANUAL":
             self.trans_mode_badge.setText(f"MANUAL [{display_gear}]")
-            self.trans_mode_badge.setStyleSheet(
-                "background-color: rgba(0, 229, 255, 0.25); color: #00E5FF; padding: 2px 8px; border-radius: 4px; border: 1px solid #00E5FF; font-weight: bold;"
-            )
+            trans_style = "background-color: rgba(0, 229, 255, 0.25); color: #00E5FF; padding: 2px 8px; border-radius: 4px; border: 1px solid #00E5FF; font-weight: bold;"
         else:
             self.trans_mode_badge.setText(f"AUTO [{display_gear}]")
-            self.trans_mode_badge.setStyleSheet(
-                "background-color: rgba(0, 245, 160, 0.15); color: #5CFFC7; padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(0, 245, 160, 0.4); font-weight: bold;"
-            )
+            trans_style = "background-color: rgba(0, 245, 160, 0.15); color: #5CFFC7; padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(0, 245, 160, 0.4); font-weight: bold;"
+        if self.trans_mode_badge.styleSheet() != trans_style:
+            self.trans_mode_badge.setStyleSheet(trans_style)
 
         # Compact Speed HUD Badge in Top Ribbon (Visible when away from Speedometer page)
         self.speed_hud_badge.setText(f"{int(round(disp_speed))} MPH [{display_gear}]")
@@ -4283,11 +4281,13 @@ class VoltesseDashboard(QMainWindow):
         # Power & Regen
         self.power_val.setText(f"{record.battery_power_kw:+.1f} kW")
         if record.battery_power_kw < -0.5:
-            self.power_val.setStyleSheet("color: #00F5A0; font-weight: bold;")
+            pwr_style = "color: #00F5A0; font-weight: bold;"
         elif record.battery_power_kw > 60.0:
-            self.power_val.setStyleSheet("color: #FFB800; font-weight: bold;")
+            pwr_style = "color: #FFB800; font-weight: bold;"
         else:
-            self.power_val.setStyleSheet("color: #5CFFC7; font-weight: bold;")
+            pwr_style = "color: #5CFFC7; font-weight: bold;"
+        if self.power_val.styleSheet() != pwr_style:
+            self.power_val.setStyleSheet(pwr_style)
 
         self.power_bar.set_power(record.battery_power_kw)
 
@@ -4298,17 +4298,13 @@ class VoltesseDashboard(QMainWindow):
         # Drive Mode badge
         self.mode_badge.setText(record.drive_mode)
         if record.drive_mode == "SPORT":
-            self.mode_badge.setStyleSheet(
-                "background-color: rgba(255, 77, 109, 0.2); color: #FF4D6D; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(255, 77, 109, 0.5); font-weight: bold;"
-            )
+            mode_style = "background-color: rgba(255, 77, 109, 0.2); color: #FF4D6D; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(255, 77, 109, 0.5); font-weight: bold;"
         elif record.drive_mode == "ECO":
-            self.mode_badge.setStyleSheet(
-                "background-color: rgba(0, 179, 116, 0.2); color: #5CFFC7; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(0, 179, 116, 0.5); font-weight: bold;"
-            )
+            mode_style = "background-color: rgba(0, 179, 116, 0.2); color: #5CFFC7; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(0, 179, 116, 0.5); font-weight: bold;"
         else:
-            self.mode_badge.setStyleSheet(
-                "background-color: rgba(0, 245, 160, 0.15); color: #5CFFC7; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(0, 245, 160, 0.4); font-weight: bold;"
-            )
+            mode_style = "background-color: rgba(0, 245, 160, 0.15); color: #5CFFC7; padding: 2px 10px; border-radius: 4px; border: 1px solid rgba(0, 245, 160, 0.4); font-weight: bold;"
+        if self.mode_badge.styleSheet() != mode_style:
+            self.mode_badge.setStyleSheet(mode_style)
 
         # Warnings / Status & DTC Toast
         curr_warnings = set(record.warnings) if record.warnings else set()
@@ -4325,16 +4321,19 @@ class VoltesseDashboard(QMainWindow):
             first_w = record.warnings[0]
             count_str = f" [{len(record.warnings)}]" if len(record.warnings) > 1 else ""
             self.status_badge.setText(f"⚠️ DTC{count_str}: {first_w}")
-            self.status_badge.setStyleSheet(
-                "background-color: rgba(255, 77, 109, 0.25); color: #FFA3B4; padding: 2px 10px; border-radius: 4px; border: 1px solid #FF4D6D; font-weight: bold;"
-            )
-            self.status_badge.setVisible(True)
+            status_style = "background-color: rgba(255, 77, 109, 0.25); color: #FFA3B4; padding: 2px 10px; border-radius: 4px; border: 1px solid #FF4D6D; font-weight: bold;"
+            if self.status_badge.styleSheet() != status_style:
+                self.status_badge.setStyleSheet(status_style)
+            if not self.status_badge.isVisible():
+                self.status_badge.setVisible(True)
         else:
-            self.status_badge.setText("SYSTEM READY")
-            self.status_badge.setStyleSheet(
-                "background-color: rgba(0, 245, 160, 0.12); color: #5CFFC7; padding: 2px 10px; border-radius: 4px;"
-            )
-            self.status_badge.setVisible(False)
+            if self.status_badge.text() != "SYSTEM READY":
+                self.status_badge.setText("SYSTEM READY")
+            status_style = "background-color: rgba(0, 245, 160, 0.12); color: #5CFFC7; padding: 2px 10px; border-radius: 4px;"
+            if self.status_badge.styleSheet() != status_style:
+                self.status_badge.setStyleSheet(status_style)
+            if self.status_badge.isVisible():
+                self.status_badge.setVisible(False)
 
         # Thermals
         self.thermal_widget.set_temperatures(

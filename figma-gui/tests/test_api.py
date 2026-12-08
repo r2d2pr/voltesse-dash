@@ -332,3 +332,33 @@ def test_logout_closes_live_stream(setup):
             assert closed.value.code==1008
         with pytest.raises(WebSocketDisconnect):  # the old login can't reopen it
             with client.websocket_connect('/api/ws/telemetry'): pass
+
+
+def test_diagnostics_downsamples_long_sessions(setup):
+    from datetime import datetime, timedelta, timezone
+    from backend.db import connect
+    settings, client, password = setup
+    sign_in(client, password)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with connect(settings) as conn:
+        sid = conn.execute(
+            "INSERT INTO vehicle_session (source_type, status, start_timestamp) VALUES ('TEST', 'COMPLETED', %s) RETURNING session_id",
+            (start,),
+        ).fetchone()['session_id']
+        rows = [
+            (sid, start + timedelta(seconds=i), 50.0, 3000, 90.0 - i * 0.01, 40.0 + i * 0.01, 1000.0, i * 0.1)
+            for i in range(2500)
+        ]
+        with conn.cursor() as cur:
+            cur.executemany(
+                'INSERT INTO telemetry_log (session_id,"timestamp",speed_mph,motor_rpm,battery_percent,motor_temperature,power_draw_watts,trip_distance_km) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
+                rows,
+            )
+    r = client.get(f'/api/sessions/{sid}/diagnostics')
+    assert r.status_code == 200
+    charts = r.json()['charts']
+    assert 0 < len(charts['battery']) <= 1500
+    assert 0 < len(charts['temperature']) <= 1500
+    # Verify data spans past row 2000 (249.9 km / 1.609344 ~= 155.3 mi, 2499 s / 60 ~= 41.6 min)
+    assert charts['battery'][-1]['x'] > 140.0
+    assert charts['temperature'][-1]['x'] > 38.0

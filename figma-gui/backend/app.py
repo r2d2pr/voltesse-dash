@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -144,6 +145,8 @@ def create_app(settings: Settings | None = None):
             "power_kw": frame.get("power_kw", round(frame.get("power", 0) / 1000.0, 2)),
             "temperature": mot_temp_f,
         })
+        if not active_websockets:
+            return
         live_payload = {
             "mode": frame.get("mode", "RACE"),
             "status": "LIVE (F1 STREAM · 20 Hz)",
@@ -540,11 +543,25 @@ def create_app(settings: Settings | None = None):
     @app.get('/api/sessions')
     def sessions(user: User):
         with connect(settings) as conn:
-            return conn.execute('''SELECT s.session_id AS id, s.driver_identifier, s.start_timestamp,
-                s.source_type, s.status, extract(epoch FROM (coalesce(s.end_timestamp, now())-s.start_timestamp)) AS duration_seconds,
-                max(t.motor_temperature) AS max_temp, count(t.log_id) AS sample_count
-                FROM vehicle_session s LEFT JOIN telemetry_log t USING(session_id)
-                GROUP BY s.session_id ORDER BY s.start_timestamp DESC LIMIT 100''').fetchall()
+            return conn.execute('''
+                WITH top_sessions AS (
+                    SELECT s.session_id AS id, s.driver_identifier, s.start_timestamp,
+                           s.source_type, s.status,
+                           extract(epoch FROM (coalesce(s.end_timestamp, now()) - s.start_timestamp)) AS duration_seconds
+                    FROM vehicle_session s
+                    ORDER BY s.start_timestamp DESC
+                    LIMIT 100
+                )
+                SELECT ts.*, stats.max_temp, stats.sample_count
+                FROM top_sessions ts
+                LEFT JOIN LATERAL (
+                    SELECT max(t.motor_temperature) AS max_temp,
+                           count(*) AS sample_count
+                    FROM telemetry_log t
+                    WHERE t.session_id = ts.id
+                ) stats ON TRUE
+                ORDER BY ts.start_timestamp DESC
+            ''').fetchall()
 
     @app.post('/api/sessions/driver')
     def set_driver(body: SetDriver, user: User):
@@ -580,11 +597,24 @@ def create_app(settings: Settings | None = None):
             return DatabaseManager.delete_sessions_audited(
                 conn, session_ids, user['username'], user['technician_id'], backup_id)
 
+    def schedule_vacuum(rows_deleted: int):
+        if rows_deleted < 1000:
+            return
+        def _vacuum():
+            try:
+                with psycopg.connect(settings.database_url, autocommit=True, connect_timeout=5) as c:
+                    c.execute('VACUUM ANALYZE telemetry_log')
+                    c.execute('VACUUM ANALYZE vehicle_session')
+            except psycopg.Error:
+                pass
+        threading.Thread(target=_vacuum, name='VoltesseVacuum', daemon=True).start()
+
     @app.delete('/api/sessions/{session_id}')
     def delete_single_session(session_id: int, user: Admin):
         deleted, rows = audited_delete(user, [session_id])
         if not deleted:
             raise HTTPException(404, "Session not found.")
+        schedule_vacuum(rows)
         return {"ok": True, "deleted": session_id, "telemetry_rows_deleted": rows}
 
     @app.post('/api/sessions/delete')
@@ -593,6 +623,7 @@ def create_app(settings: Settings | None = None):
             return {"ok": True, "deleted_count": 0}
         backup_id = run_backup(user)
         deleted, rows = audited_delete(user, body.session_ids, backup_id)
+        schedule_vacuum(rows)
         return {"ok": True, "deleted_count": deleted, "telemetry_rows_deleted": rows, "backup_id": backup_id}
 
     @app.post('/api/sessions/delete-all')
@@ -610,17 +641,48 @@ def create_app(settings: Settings | None = None):
             if not session:
                 raise HTTPException(404, 'Session not found.')
             # Aggregated SQL views from the existing project schema; no invented trend lines.
+            # Unaggregated series (battery, temperature) are downsampled across 0%-100% of the
+            # session when exceeding MAX_SERIES_POINTS instead of truncating with LIMIT.
+            max_series_points = 1500
             charts = {}
-            for key, view, x, y in [
-                ('efficiency', 'v_efficiency_by_speed', 'speed_bucket_mph', 'wh_per_mile'),
-                ('power_temp', 'v_power_by_temperature', 'temperature_bucket_c', 'avg_power_watts'),
-                ('battery', 'v_battery_over_distance', 'trip_distance_km', 'battery_percent'),
-                ('power_rpm', 'v_power_by_rpm', 'rpm_bucket', 'avg_power_watts'),
-                ('temperature', 'v_temperature_over_time', 'seconds_into_session', 'motor_temperature'),
+            for key, view, x, y, is_series in [
+                ('efficiency', 'v_efficiency_by_speed', 'speed_bucket_mph', 'wh_per_mile', False),
+                ('power_temp', 'v_power_by_temperature', 'temperature_bucket_c', 'avg_power_watts', False),
+                ('battery', 'v_battery_over_distance', 'trip_distance_km', 'battery_percent', True),
+                ('power_rpm', 'v_power_by_rpm', 'rpm_bucket', 'avg_power_watts', False),
+                ('temperature', 'v_temperature_over_time', 'seconds_into_session', 'motor_temperature', True),
             ]:
                 # Identifiers are constants above, never supplied by the client.
-                rows = conn.execute(f'SELECT {x} AS x, {y} AS y FROM {view} WHERE session_id=%s ORDER BY {x} LIMIT 2000',
-                                    (session_id,)).fetchall()
+                if is_series:
+                    rows = conn.execute(
+                        f'''
+                        WITH numbered AS (
+                            SELECT {x} AS x, {y} AS y,
+                                   row_number() OVER (ORDER BY {x}) AS rn,
+                                   count(*) OVER () AS total
+                            FROM {view}
+                            WHERE session_id=%s
+                        ),
+                        bucketed AS (
+                            SELECT x, y,
+                                   CASE
+                                       WHEN total <= %s THEN rn
+                                       ELSE least(%s, floor(((rn - 1)::float8 / total) * %s)::int + 1)
+                                   END AS bucket
+                            FROM numbered
+                        )
+                        SELECT avg(x)::float8 AS x, avg(y)::float8 AS y
+                        FROM bucketed
+                        GROUP BY bucket
+                        ORDER BY bucket
+                        ''',
+                        (session_id, max_series_points, max_series_points, max_series_points),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f'SELECT {x} AS x, {y} AS y FROM {view} WHERE session_id=%s ORDER BY {x} LIMIT 2000',
+                        (session_id,),
+                    ).fetchall()
                 if key == 'battery':
                     rows = [{'x': float(r['x']) / 1.609344, 'y': r['y']} for r in rows]
                 if key == 'temperature':
@@ -664,9 +726,14 @@ def create_app(settings: Settings | None = None):
                         env[mapping[key]] = value
                 env['PGCONNECT_TIMEOUT'] = '5'
                 subprocess.run(['pg_dump', '--format=custom', '--no-owner', '--file', str(path)],
-                               env=env, check=True, capture_output=True, timeout=120)
+                               env=env, check=True, capture_output=True, timeout=600)
                 conn.execute("UPDATE backup_log SET backup_status='SUCCESS',file_reference=%s WHERE backup_id=%s", (path.name, backup_id))
                 conn.commit()
+                # Keep only the 5 newest manual backups on disk so the Pi SD card cannot fill up.
+                dumps = sorted(directory.glob('voltesse_*.dump'), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old_dump in dumps[5:]:
+                    if old_dump != path:
+                        old_dump.unlink(missing_ok=True)
             except (OSError, subprocess.SubprocessError):
                 if path:
                     path.unlink(missing_ok=True)

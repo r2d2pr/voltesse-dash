@@ -329,6 +329,7 @@ function Live({ api, prefs }) {
     let ws;
     let timer;
     let deadCheck;
+    let lastFrameAt = 0;
     function connect() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${location.host}/api/ws/telemetry`;
@@ -337,12 +338,14 @@ function Live({ api, prefs }) {
       ws.onmessage = (e) => {
         try {
           const frame = JSON.parse(e.data);
+          lastFrameAt = Date.now();
           setWsData(frame);
           setWsActive(true);
         } catch (err) {}
       };
       ws.onerror = () => { try { ws.close(); } catch (err) {} };
       ws.onclose = () => {
+        lastFrameAt = 0;
         setWsActive(false);
         timer = setTimeout(connect, 2000);
       };
@@ -350,12 +353,9 @@ function Live({ api, prefs }) {
     connect();
 
     deadCheck = setInterval(() => {
-      setWsData(current => {
-        if (!current) return current;
-        const age = (Date.now() - new Date(current.timestamp).getTime()) / 1000;
-        if (age > 3.0) setWsActive(false);
-        return current;
-      });
+      if (lastFrameAt && Date.now() - lastFrameAt > 3000) {
+        setWsActive(false);
+      }
     }, 1000);
 
     return () => {

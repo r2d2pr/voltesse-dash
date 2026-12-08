@@ -18,6 +18,9 @@ Environment="VOLTESSE_DB_URL=postgresql://voltesse:voltesse@localhost:5432/volte
 # Fullscreen kiosk launch via Cage Wayland compositor with explicit 800x480 resolution
 ExecStart=/usr/bin/cage -s -- /home/admin/voltesse-dash/venv/bin/python main.py --mode TEST --screen DSI-1 --geometry 800x480
 #ExecStart=/usr/bin/cage -s -- /home/admin/voltesse-dash/venv/bin/python main.py --screen DSI-1 --geometry 800x480
+# Signal Python child before Cage tears down Wayland so DB session closes as COMPLETED
+ExecStop=/bin/sh -c 'pkill -TERM -P $MAINPID 2>/dev/null || true; i=0; while kill -0 $MAINPID 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done'
+TimeoutStopSec=10
 Restart=always
 RestartSec=5
 

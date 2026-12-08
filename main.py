@@ -8,12 +8,14 @@ as well as runtime write access controls and session export capabilities.
 """
 
 import argparse
+import atexit
 import json
 import logging
 import os
 import signal
 import socket
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -23,7 +25,7 @@ os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "0")
 os.environ.setdefault("QT_SCALE_FACTOR", "1.0")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSocketNotifier, Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 
 from src.can_bus_source import CANTelemetrySource
@@ -177,9 +179,9 @@ class VoltesseApp:
         self.db_manager.set_source_type(MODE_TO_SOURCE_TYPE.get(initial_mode, "CAN_BUS"))
 
         # Session-based retention: keep the newest N sessions (0 disables pruning)
-        keep_sessions = getattr(args, "keep_sessions", 20)
-        if keep_sessions and keep_sessions > 0:
-            self.db_manager.prune_old_sessions(keep_sessions=keep_sessions)
+        self._keep_sessions = getattr(args, "keep_sessions", 20)
+        if self._keep_sessions and self._keep_sessions > 0:
+            self.db_manager.prune_old_sessions(keep_sessions=self._keep_sessions)
 
         self.driver_name = getattr(args, "driver", "Driver 1") or "Driver 1"
         self.session_id = self.db_manager.start_session(
@@ -236,10 +238,40 @@ class VoltesseApp:
         self.gui.pause_requested.connect(self._toggle_pause)
 
         # Connect window close / application quit
+        self._shutdown_done = False
         self.app.aboutToQuit.connect(self.shutdown)
+
+        # Poll for OS termination signals (SIGTERM / SIGINT / SIGHUP) + zero-latency wakeup socket
+        self._signal_timer = QTimer(self.app)
+        self._signal_timer.setInterval(100)
+        self._signal_timer.timeout.connect(self._check_shutdown_signal)
+        self._signal_timer.start()
+
+        self._wakeup_r = None
+        self._wakeup_w = None
+        self._wakeup_notifier = None
+        try:
+            rsock, wsock = socket.socketpair()
+            rsock.setblocking(False)
+            wsock.setblocking(False)
+            signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
+            self._wakeup_r, self._wakeup_w = rsock, wsock
+            self._wakeup_notifier = QSocketNotifier(rsock.fileno(), QSocketNotifier.Type.Read, self.app)
+            self._wakeup_notifier.activated.connect(self._on_wakeup_socket)
+        except Exception:
+            pass
+
+        # Periodic retention pruning (every 1 hour) for multi-day continuous runs
+        self._retention_timer = QTimer(self.app)
+        if self._keep_sessions and self._keep_sessions > 0:
+            self._retention_timer.setInterval(3600 * 1000)
+            self._retention_timer.timeout.connect(self._run_periodic_retention)
+            self._retention_timer.start()
 
         # Track statistics for session summary
         self._max_speed = 0.0
+        self._speed_sum = 0.0
+        self._speed_count = 0
         self._total_distance = 0.0
         self._final_soc = 88.5
 
@@ -257,7 +289,6 @@ class VoltesseApp:
         except Exception as e:
             logger.warning("Could not bind UDP command socket on 127.0.0.1:9872: %s", e)
 
-        from PyQt6.QtCore import QTimer
         self._cmd_timer = QTimer()
         self._cmd_timer.setInterval(50)
         self._cmd_timer.timeout.connect(self._poll_udp_commands)
@@ -525,10 +556,35 @@ class VoltesseApp:
     def _track_stats(self, record) -> None:
         if record.speed_kmh > self._max_speed:
             self._max_speed = record.speed_kmh
+        self._speed_sum += record.speed_kmh
+        self._speed_count += 1
         self._total_distance = record.trip_distance_km
         self._final_soc = record.battery_soc
         if self.current_mode == "OBD" and hasattr(self.gui, "update_obd_diagnostics"):
             self.gui.update_obd_diagnostics(self.obd_stream.extra_diagnostics)
+
+    def _on_wakeup_socket(self) -> None:
+        if self._wakeup_r is not None:
+            try:
+                self._wakeup_r.recv(64)
+            except Exception:
+                pass
+        self._check_shutdown_signal()
+
+    def _check_shutdown_signal(self) -> None:
+        if _shutdown_requested:
+            logger.info("OS termination signal received; quitting Qt event loop.")
+            self.app.quit()
+
+    def _run_periodic_retention(self) -> None:
+        if not self._keep_sessions or self._keep_sessions <= 0 or self.db_manager.read_only:
+            return
+        threading.Thread(
+            target=self.db_manager.prune_old_sessions,
+            kwargs={"keep_sessions": self._keep_sessions},
+            name="VoltesseRetention",
+            daemon=True,
+        ).start()
 
     def start(self) -> int:
         """Enters Qt event loop."""
@@ -537,17 +593,37 @@ class VoltesseApp:
 
     def shutdown(self) -> None:
         """Clean shutdown handler ensuring threads and DB connections flush."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._signal_timer.stop()
+        self._retention_timer.stop()
+        if self._wakeup_notifier is not None:
+            self._wakeup_notifier.setEnabled(False)
+        try:
+            signal.set_wakeup_fd(-1)
+        except Exception:
+            pass
+        for wsock_attr in ("_wakeup_r", "_wakeup_w"):
+            try:
+                sock = getattr(self, wsock_attr, None)
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
         logger.info("Shutting down Voltesse Dash...")
 
         for stream in (self.can_stream, self.sim_stream, self.test_stream, self.obd_stream):
             if stream.isRunning():
                 stream.stop()
 
+        avg_speed = (self._speed_sum / self._speed_count) if self._speed_count else 0.0
+
         # Complete trip session in database
         self.db_manager.end_session(
             final_soc=self._final_soc,
             max_speed=self._max_speed,
-            avg_speed=0.0,
+            avg_speed=avg_speed,
             distance_km=self._total_distance,
             energy_kwh=0.0,
         )
@@ -555,11 +631,14 @@ class VoltesseApp:
         # Flush batched writes and close database
         self.db_manager.close()
 
-        # Close UDP broadcast socket
-        try:
-            self._udp_sock.close()
-        except Exception:
-            pass
+        # Close UDP sockets
+        for sock_attr in ("_udp_sock", "_cmd_sock"):
+            try:
+                sock = getattr(self, sock_attr, None)
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
 
         logger.info("Shutdown complete.")
 
@@ -735,9 +814,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+_shutdown_requested = False
+
+
+def _request_shutdown(signum, _frame) -> None:
+    global _shutdown_requested
+    _shutdown_requested = True
+
+
 def main() -> None:
-    # Allow Ctrl+C to terminate application cleanly
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    # Handle Ctrl+C, systemd SIGTERM, and SIGHUP cleanly so sessions close as COMPLETED
+    signal.signal(signal.SIGINT, _request_shutdown)
+    signal.signal(signal.SIGTERM, _request_shutdown)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _request_shutdown)
 
     args = parse_args()
 
@@ -762,6 +852,7 @@ def main() -> None:
         sys.exit(0)
 
     voltesse_app = VoltesseApp(args)
+    atexit.register(voltesse_app.shutdown)
     sys.exit(voltesse_app.start())
 
 

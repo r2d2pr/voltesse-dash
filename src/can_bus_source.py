@@ -472,21 +472,23 @@ class CANMockTransmitter(threading.Thread):
                 mode = 1  # DRIVE
                 gear_byte = 3  # D in auto
 
-            f1_data = struct.pack(">HHBBBB", int(speed * 10), rpm, int(thr), int(brk), mode, gear_byte)
-            msg1 = can.Message(arbitration_id=CAN_ID_SPEED_MOTOR, data=f1_data, is_extended_id=False)
-
-            soc = max(10.0, soc - 0.002)
-            volt = 398.0 - (thr * 0.1)
-            curr = thr * 1.5
-            dist += (speed / 3600.0) * self.interval
-            f2_data = struct.pack(">HHhH", int(soc * 10), int(volt * 10), int(curr * 10), int(dist * 10))
-            msg2 = can.Message(arbitration_id=CAN_ID_BATTERY, data=f2_data, is_extended_id=False)
-
-            steer = 0.0
-            f3_data = struct.pack(">BBBBHh", int(32 + 40), int(48 + 40), int(41 + 40), int(22 + 40), 0, int(steer * 10))
-            msg3 = can.Message(arbitration_id=CAN_ID_THERMALS_WARN, data=f3_data, is_extended_id=False)
-
             try:
+                f1_data = struct.pack(">HHBBBB", int(speed * 10), rpm, int(thr), int(brk), mode, gear_byte)
+                msg1 = can.Message(arbitration_id=CAN_ID_SPEED_MOTOR, data=f1_data, is_extended_id=False)
+
+                soc = 90.0 if soc <= 10.0 else soc - 0.002
+                volt = 398.0 - (thr * 0.1)
+                curr = thr * 1.5
+                dist += (speed / 3600.0) * self.interval
+                # Wrap unsigned 16-bit odometer field cleanly for multi-day bench runs (>6,553.5 km)
+                dist_field = int(dist * 10) % 65536
+                f2_data = struct.pack(">HHhH", int(soc * 10), int(volt * 10), int(curr * 10), dist_field)
+                msg2 = can.Message(arbitration_id=CAN_ID_BATTERY, data=f2_data, is_extended_id=False)
+
+                steer = 0.0
+                f3_data = struct.pack(">BBBBHh", int(32 + 40), int(48 + 40), int(41 + 40), int(22 + 40), 0, int(steer * 10))
+                msg3 = can.Message(arbitration_id=CAN_ID_THERMALS_WARN, data=f3_data, is_extended_id=False)
+
                 self.bus.send(msg1)
                 self.bus.send(msg2)
                 self.bus.send(msg3)

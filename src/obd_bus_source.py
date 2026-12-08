@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -256,6 +257,23 @@ class OBDTelemetrySource(CANTelemetrySource):
             logger.error("Failed to launch native OBD poller: %s", e)
             self.status_changed.emit("ERROR")
             return
+
+        def _drain_stderr(pipe) -> None:
+            try:
+                for err_line in pipe:
+                    err_line = err_line.strip()
+                    if err_line:
+                        logger.warning("native obd_poller: %s", err_line)
+            except Exception:
+                pass
+
+        if self._native_proc.stderr is not None:
+            threading.Thread(
+                target=_drain_stderr,
+                args=(self._native_proc.stderr,),
+                name="OBDStderrDrain",
+                daemon=True,
+            ).start()
 
         connected_emitted = False
         last_emit_time = time.monotonic()
