@@ -1,8 +1,8 @@
-# Voltesse Dash ⚡ v6.1.0
+# Voltesse Dash ⚡ v6.2.0
 
 > **Authenticated Figma Technician Interface:** See [figma-gui/README.md](figma-gui/README.md) for the React/Vite laptop GUI, FastAPI backend, local setup, and [Figma handoff](figma-gui/FIGMA_HANDOFF.md).
 
-[![Version](https://img.shields.io/badge/version-6.1.0-00F5A0.svg)](https://github.com/r2d2pr/voltesse-dash)
+[![Version](https://img.shields.io/badge/version-6.2.0-00F5A0.svg)](https://github.com/r2d2pr/voltesse-dash)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![GUI](https://img.shields.io/badge/PyQt-6-green.svg)](https://riverbankcomputing.com/software/pyqt/)
 [![Web](https://img.shields.io/badge/FastAPI%20%7C%20React%2019-20Hz%20F1%20Push-00F5D4.svg)](figma-gui/)
@@ -10,7 +10,29 @@
 [![CAN](https://img.shields.io/badge/CAN-SocketCAN%20%7C%20virtual-orange.svg)](https://python-can.readthedocs.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A modern automotive digital cockpit, web-based technician admin portal, and local telemetry logging engine for embedded displays, including Raspberry Pi, and EV powertrains. Version 6.1.0 delivers technician driver profile assignment with real-time cockpit uplink, single/batch/all session deletion controls, normalized telemetry persistence, and streamlined dashboard settings. Built with **Python**, **PyQt6**, **FastAPI**, **React 19**, **python-can**, and **PostgreSQL**.
+A modern automotive digital cockpit, web-based technician admin portal, and local telemetry logging engine for embedded displays, including Raspberry Pi, and EV powertrains. Version 6.2.0 introduces dedicated F4 OBD-II mode with a native C SocketCAN poller, authenticated and origin-checked live WebSocket telemetry streaming, admin-only audited session deletion with mandatory pre-delete backups, and PostgreSQL backup restore/comparison tooling. Built with **Python**, **PyQt6**, **FastAPI**, **React 19**, **python-can**, and **PostgreSQL**.
+
+---
+
+## What's New in Version 6.2.0 🏁
+
+- 🔐 **Authenticated & Origin-Checked Live Telemetry WebSocket (`/api/ws/telemetry`)**:
+  - Handshake now validates both the `Origin` header and the signed-in session cookie via the shared `session_user` check, refusing unauthenticated or foreign-origin connections with HTTP `403`.
+  - Active WebSocket streams are bound to their login session: signing out immediately closes open streams and expired sessions are dropped.
+  - Updated `figma-gui/web/vite.config.js` dev proxy to forward WebSockets (`ws: true`).
+- 🛡️ **Admin-Only Session Deletion, Audit Trail & Pre-Delete Backups**:
+  - Single, batch, and delete-all session endpoints now require the `ADMIN` role (`403 Forbidden` for non-admin technicians); delete-all requires explicit `{"confirm": "DELETE ALL SESSIONS"}` confirmation.
+  - Added `deletion_audit` table (and `idx_deletion_audit_time` index) in `db/schema.sql`, written atomically in the same transaction via `DatabaseManager.delete_sessions_audited()`.
+  - Batch delete and delete-all automatically capture a `pg_dump` backup logged in `backup_log` before deleting, aborting with `503` if the backup fails; removed `RESTART IDENTITY` so audited session IDs are never reused.
+- 💾 **Manual Backup Restore & Verification Scripts (`db/scripts/`)**:
+  - `db/scripts/restore.sh <backup.dump> <target_db>`: validates the custom-format dump file, refuses to overwrite the live/configured database or any non-empty database, and restores atomically.
+  - `db/scripts/compare.sh <source_db> <target_db>`: verifies every table by row count and full-row checksum (reporting the expected `backup_log` `STARTED` vs `SUCCESS` row difference and exiting `1` on any mismatch).
+  - `db/scripts/_url.sh`: shared database URL helper for backup/restore scripts.
+- 🚗 **Dedicated F4 OBD-II Mode & Native C SocketCAN Poller**:
+  - Added `native/obd_poller.c` (~25–30 Hz kernel `CAN_RAW_FILTER` SocketCAN poller), `src/obd_bus_source.py`, and `src/obd_diag_widget.py` for a 6-card live OBD-II diagnostics page in the PyQt6 cockpit.
+- ⚡ **Cockpit Thermal & Render Optimizations**:
+  - Tuned default telemetry poll rate to 20 Hz (50 ms) across `main.py`, `src/simulation_source.py`, and `src/telemetry_source.py` for passive Raspberry Pi thermals.
+  - Batched speed gauge property updates and consolidated repaints per frame in `src/dashboard_gui.py`.
 
 ---
 
@@ -113,14 +135,15 @@ A modern automotive digital cockpit, web-based technician admin portal, and loca
 ```
 voltesse-dash/
 ├── db/                        # PostgreSQL schema, sample seed data, Docker Compose, backup/migration scripts
-│   ├── schema.sql             # Relational SRS schema (technician_user, vehicle_session, telemetry_log, backup_log)
+│   ├── schema.sql             # Relational SRS schema (technician_user, vehicle_session, telemetry_log, backup_log, deletion_audit)
+│   ├── scripts/               # Backup, restore.sh, compare.sh, seed.sh, migrate_to_pi.sh
 │   ├── seed.sql               # Seed sample telemetry and sessions
 │   ├── docker-compose.yml     # Local PostgreSQL 16 container definition
 │   └── README.md              # Database setup and Raspberry Pi migration guide
 ├── data/
 │   └── exports/               # Generated CSV & JSON session dumps (auto-created)
 ├── src/
-│   ├── __init__.py            # Package version (v6.1.0)
+│   ├── __init__.py            # Package version (v6.2.0)
 │   ├── can_bus_source.py      # CAN Bus interface, frame decoders, and synchronized mock transmitter
 │   ├── obd_bus_source.py      # Standard OBD-II (SAE J1979) CAN poller & native C bridge (F4 OBD Mode)
 │   ├── obd_diag_widget.py     # Dedicated 6-card OBD-II Live Diagnostics page (F4 OBD Mode)
