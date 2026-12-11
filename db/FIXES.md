@@ -13,6 +13,8 @@ Status of the database hardening work: what was wrong, why it mattered, and how 
 | 7 | Migrations | Planned |
 | 8 | Single delete implementation | Done (part of Fix 1) |
 | 9 | Wait for PostgreSQL at boot | Code done (part of Fix 2) |
+| 10 | Close sessions cleanly on service restart (status and summary) | Planned (found in T04) |
+| 11 | Session graphs cut off after ~100 seconds (`LIMIT 2000`) | Planned (found in T04) |
 
 ---
 
@@ -110,6 +112,33 @@ Done as part of Fix 2 (service ordering). Still to be checked on the Pi.
 **Plan.** One folder of numbered migrations, a `schema_version` table, and a single `migrate` command used by both the cockpit and the backend.
 
 **Pass when.** An empty database reaches the full schema with one command, and running it again changes nothing.
+
+### Fix 10: Close sessions cleanly on service restart (status and summary)
+
+Found during test T04 (Historical data): after restarting the service, no session shows as `COMPLETED` and none has a summary.
+
+**Problem.** A session is only marked `COMPLETED` by `DatabaseManager.end_session()` (`src/database.py`). That is called from `shutdown()` in `main.py`, which is connected to Qt's `aboutToQuit` and only runs when the app exits normally. `systemctl restart` (and a reboot) sends SIGTERM. The cockpit has no SIGTERM handler, so Python's default kills it immediately and `shutdown()` never runs. Ctrl+C does the same, because `main.py` sets SIGINT to the default action too. The session stays `ACTIVE`, and the next `start_session()` marks it `INTERRUPTED` (end time = its last reading), the same as after a crash. In kiosk mode (`cage`, `Restart=always`) there's no normal way to quit, so in practice every session ends `INTERRUPTED`. Even on a clean exit, `shutdown()` stores `avg_speed=0.0` and `energy_kwh=0.0` as fixed values instead of calculating them.
+
+**Why it matters.** Planned restarts look like crashes, and sessions have no summary (end battery %, max/average speed, distance, energy). Readings themselves are safe: they are written every 1 second or 25 readings, so a kill loses at most about the last second, which is within PR-6. The summary can be recalculated from the stored readings (`get_trip_summary()`). Related SRS: FR-6, PR-6.
+
+**Plan.**
+- Handle SIGTERM (and SIGINT) by asking Qt to quit, so `shutdown()` runs, the last batch is flushed and the session is marked `COMPLETED`. systemd waits up to 90 seconds by default before forcing a stop.
+- Calculate the summary from the stored readings instead of passing fixed zeros.
+- When `start_session()` marks a leftover session `INTERRUPTED`, fill in its summary from its readings too. A power cut can never run shutdown code, so this recovery path stays.
+
+**Pass when.** `systemctl restart voltesse-dash` leaves the session `COMPLETED` with real summary values. Killing the process with `kill -9`, as a stand-in for a power cut, leaves it `INTERRUPTED` with a summary after the next start, and no readings before the last second are lost.
+
+### Fix 11: Session graphs cut off after ~100 seconds (`LIMIT 2000`)
+
+Found during test T04 (Historical data): the temperature and battery graphs only show the start of longer sessions.
+
+**Problem.** The diagnostics endpoint (`/api/sessions/{id}/diagnostics` in `figma-gui/backend/app.py`) loads each chart with `... ORDER BY {x} LIMIT 2000`, which keeps the first 2,000 rows and drops the rest. Two of the five charts read views with one row per reading: `v_temperature_over_time` and `v_battery_over_distance`. The cockpit logs 20 readings per second (50 ms), so 2,000 rows is about 100 seconds. Anything after about 1 min 40 s isn't drawn. For the battery chart, the cut is by distance. The other three charts (efficiency by speed, power by temperature, power by RPM) are grouped into ranges, return only a few rows, and are not affected.
+
+**Why it matters.** No data is lost; the database has every reading. But the graphs silently show only the start of the session and hide the most recent part, which is what PR-7 asks the analysis view to include ("at least the last 15 seconds of active telemetry"). Related SRS: PR-7, FR-10.
+
+**Plan.** Keep a cap on the number of points, since an hour is about 72,000 readings per chart, too many to send and draw, but downsample instead of truncating. Group readings into time (or distance) slices sized so the whole session fits in about 2,000 points, and average each slice. Short sessions keep full detail; long sessions are shown end to end with less detail.
+
+**Pass when.** For a session longer than 100 seconds, including one of 30+ minutes, both graphs cover the whole session, from start to end time or distance, with at most about 2,000 points each, and the last 15 seconds are visible.
 
 ### Smaller fixes
 
