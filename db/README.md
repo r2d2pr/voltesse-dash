@@ -6,7 +6,8 @@ Database fixes done and planned: see [FIXES.md](FIXES.md).
 
 | File | Purpose |
 |------|---------|
-| `schema.sql` | Tables, indexes, retention function and technician metric views. The app runs it automatically at startup (it is safe to run repeatedly). |
+| `schema.sql` | Tables, indexes, retention function and technician metric views. The app runs it at startup when it connects as the owner (it is safe to run repeatedly); as `voltesse_writer` it only checks the tables exist. |
+| `roles.sql` | Separate accounts: `voltesse` (admin, owns the tables, schema changes only), `voltesse_writer` (cockpit, no DELETE) and `voltesse_api` (backend, no TRUNCATE/DROP). Run as the admin after `schema.sql` and after every schema change, then set the passwords with `\password`. See [FIXES.md](FIXES.md), Fix 3. |
 | `seed.sql` | Fake sample data (3 sessions, 1800 readings) for trying queries. |
 | `docker-compose.yml`, `.env.example` | Local PostgreSQL in Docker. |
 | `scripts/` | `seed.sh`, `backup.sh`, `migrate_to_pi.sh`. |

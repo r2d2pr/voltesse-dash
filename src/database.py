@@ -262,8 +262,14 @@ class DatabaseManager:
             return
         try:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-            with self._get_connection(read_only=False) as conn:
-                conn.execute(schema_sql)
+            try:
+                with self._get_connection(read_only=False) as conn:
+                    conn.execute(schema_sql)
+            except psycopg.errors.InsufficientPrivilege:
+                # The cockpit account doesn't own the tables (db/roles.sql); the admin
+                # account keeps the schema up to date. Go on if the tables are usable.
+                with self._get_connection(read_only=False) as conn:
+                    conn.execute("SELECT 1 FROM vehicle_session, telemetry_log LIMIT 0")
             self._schema_ready = True
             logger.info("PostgreSQL schema ready at %s", redact_db_url(self.db_url))
         except (OSError, psycopg.Error) as e:
@@ -441,13 +447,14 @@ class DatabaseManager:
         """
         if session_ids is None:
             action = "DELETE_ALL"
-            # Blocks the telemetry writer so the counts match exactly what TRUNCATE removes.
+            # Blocks the telemetry writer so the counts match exactly what the DELETE removes.
             conn.execute("LOCK TABLE vehicle_session, telemetry_log IN ACCESS EXCLUSIVE MODE")
             ids = [r["session_id"] for r in conn.execute(
                 "SELECT session_id FROM vehicle_session ORDER BY session_id")]
             rows = conn.execute("SELECT count(*) AS n FROM telemetry_log").fetchone()["n"]
-            # No RESTART IDENTITY: reused session IDs would make old audit rows ambiguous.
-            conn.execute("TRUNCATE TABLE telemetry_log, vehicle_session")
+            # DELETE, not TRUNCATE: the API account has no TRUNCATE (db/roles.sql).
+            # Telemetry goes by ON DELETE CASCADE, and session IDs are never reused.
+            conn.execute("DELETE FROM vehicle_session")
         else:
             action = "DELETE_ONE" if len(session_ids) == 1 else "DELETE_BATCH"
             # FOR UPDATE stops new readings landing in these sessions between count and delete.

@@ -9,6 +9,12 @@ Systemd service unit definitions for running the Voltesse Cockpit and Technician
 ## Installation on Raspberry Pi
 
 ```bash
+# 00. Each program has its own database account (db/roles.sql). Create them once
+#     as the admin account, then set their passwords by hand:
+psql -U voltesse -d voltesse_dash -f db/roles.sql
+psql -U voltesse -d voltesse_dash -c '\password voltesse_writer'   # cockpit
+psql -U voltesse -d voltesse_dash -c '\password voltesse_api'      # technician portal
+
 # 0. Database settings for the cockpit live outside git. Create the file once,
 #    then put the real password in it (never commit it):
 sudo install -d -m 755 /etc/voltesse

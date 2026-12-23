@@ -6,7 +6,7 @@ Status of the database hardening work: what was wrong, why it mattered, and how 
 |-----|-------|--------|
 | 1 | Only admins can delete, with audit trail and pre-delete backup | Done (`fa7d7d2`) |
 | 2 | No secrets in service files, restricted origins, service ordering | Code done, Pi tests pending |
-| 3 | Separate database accounts | Planned |
+| 3 | Separate database accounts | Done locally, Pi setup pending |
 | 4 | Scheduled backups | Planned |
 | 5 | Restore script | Planned |
 | 6 | Retention | Planned |
@@ -65,6 +65,33 @@ Done as part of Fix 1. `grep -rn "DELETE FROM" src figma-gui/backend` finds dele
 - Change the database password on the Pi, done by hand and never committed. The old password is still in git history, so changing it is what makes those copies useless. Whether to also clean the history is still open.
 - Decide whether to keep `voltesse-technician.service`. It and `voltesse-figma-gui.service` both start the same backend on port 8501, so enabling both makes one fail.
 
+### Fix 3: Separate database accounts
+
+**Problem.** The cockpit, the web backend and the migrations all used the same database account, `voltesse`, which owns every table. A bug or a stolen password in either app could `TRUNCATE` or `DROP` everything. The backend's delete-all also used `TRUNCATE` itself.
+
+**Why it mattered.** The app checks from Fix 1 (admin role, audit, backup first) only hold if the database refuses what the apps should never do. With one owner account, nothing in the database stopped it.
+
+**Solution.**
+- `db/roles.sql` creates two login accounts, without passwords (they are set by hand with `\password`, never in a file):
+  - `voltesse_writer` (cockpit): read, add and update sessions and telemetry. No `DELETE`.
+  - `voltesse_api` (backend): reads everything (`pg_dump` backups need that) and can write only the tables and columns the API uses. It owns nothing, so it can't `DROP` or `ALTER`, and it has no `TRUNCATE`.
+  - `voltesse` stays the admin: it owns the tables and is used only for `schema.sql`, `roles.sql` and `manage.py` commands (`DATABASE_URL=<admin url> python -m backend.manage migrate`).
+- The script removes and re-grants everything each run, so rerunning it is safe. It must be rerun after every schema change, because new tables get no grants until then (Fix 7 can make `migrate` do it).
+- `prune_old_sessions()` is `SECURITY DEFINER`: it runs as the owner, so the cockpit can still apply retention without `DELETE`. Its `search_path` is fixed to the schema it was created in.
+- Delete-all uses `DELETE FROM vehicle_session` (telemetry goes by `ON DELETE CASCADE`) instead of `TRUNCATE`. It is slower on large tables, which is acceptable for a rare admin action.
+- The cockpit still runs `schema.sql` at startup. As the writer that is refused, so it checks the tables exist and carries on logging (before, it would have turned logging off).
+- `services/voltesse-dash.env.example` and `figma-gui/.env.example` use the new accounts.
+
+**Tested (automated).** `test_separate_db_accounts` in `tests/test_voltesse.py`: both accounts are refused `TRUNCATE` and `DROP`, the writer is refused `DELETE`, the cockpit as the writer logs and prunes, and the API account runs delete-all.
+
+**Limit.** The writer can call `prune_old_sessions(1, 0)` and remove every finished session except the newest. The function refuses less than 1; raising that floor to the PR-4 minimum belongs to Fix 6.
+
+**Tested (manual, local Docker, `voltesse_test`).** `voltesse_api` was refused `TRUNCATE` and `DROP TABLE`. `voltesse_writer` could add a session and a reading but was refused `DELETE`. The cockpit as `voltesse_writer` logged a full session (379 readings). The web portal as `voltesse_api` handled login, sessions, diagnostics, settings, a backup (`SUCCESS`) and an admin delete (`DELETE_ONE`, with its audit row).
+
+**Passwords with special characters.** A `$` in a password gets changed by the shell inside a double-quoted URL, and `@ : / ? # %` must be URL-encoded. Locally it is simplest to leave the password out of the URL and give it through `PGPASSWORD` (`read -rs "PGPASSWORD?password: "; export PGPASSWORD`), which libpq uses when the URL has none.
+
+**Still to do.** The same setup on the Pi: run `roles.sql`, set both passwords, and switch `/etc/voltesse/dash.env` and `figma-gui/.env` to the new accounts (`services/README.md`).
+
 ### Fix 9: Wait for PostgreSQL at boot
 
 Done as part of Fix 2 (service ordering). Still to be checked on the Pi.
@@ -72,14 +99,6 @@ Done as part of Fix 2 (service ordering). Still to be checked on the Pi.
 ---
 
 ## Planned
-
-### Fix 3: Separate database accounts
-
-**Problem.** The cockpit, the web backend and the migrations all use the same database account, which owns every table. Any of them can run `TRUNCATE` or `DROP TABLE`.
-
-**Plan.** Three accounts: a **writer** for the cockpit (insert telemetry, can't delete sessions), an **API** account for the backend (no `TRUNCATE` or `DROP`, doesn't own the tables), and an **admin** used only for migrations.
-
-**Pass when.** Destructive commands are refused for the app accounts, and both apps still work.
 
 ### Fix 4: Scheduled backups
 

@@ -123,10 +123,13 @@ CREATE INDEX IF NOT EXISTS idx_deletion_audit_time ON deletion_audit (created_at
 -- older than keep_days. keep_days = 0 gives pure session-based retention.
 -- Sessions still ACTIVE are never deleted. Returns how many were deleted.
 -- The final N and day values are to be approved by the team (PR-4).
+-- SECURITY DEFINER: runs as the table owner, so the cockpit account can prune
+-- without being allowed to DELETE (db/roles.sql). search_path is pinned to the
+-- schema it was created in, so a caller can't swap in other tables.
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION prune_old_sessions(keep_sessions INT DEFAULT 20, keep_days INT DEFAULT 0)
 RETURNS INT
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
 DECLARE
     deleted INT;
 BEGIN

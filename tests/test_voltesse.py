@@ -391,6 +391,44 @@ class TestDatabaseManager(unittest.TestCase):
         deleted = self.db.delete_sessions([s1, s2])
         self.assertEqual(deleted, 2)
 
+    def test_separate_db_accounts(self):
+        """Fix 3: with db/roles.sql the app accounts can't TRUNCATE or DROP, and the apps still work."""
+        root = Path(__file__).resolve().parent.parent
+        with psycopg.connect(self.db_url, autocommit=True) as conn:
+            conn.execute((root / "figma-gui/backend/schema.sql").read_text())
+            conn.execute((root / "db/roles.sql").read_text())
+
+        def refused(role, sql):
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute(f"SET ROLE {role}")
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=f"{role}: {sql}"):
+                    conn.execute(sql)
+
+        for role in ("voltesse_writer", "voltesse_api"):
+            refused(role, "TRUNCATE telemetry_log")
+            refused(role, "DROP TABLE backup_log")
+        refused("voltesse_writer", "DELETE FROM vehicle_session")
+
+        # The cockpit as the writer: can't run schema.sql, still logs and prunes.
+        writer = DatabaseManager(db_url=self.db_url + "%20-crole%3Dvoltesse_writer",
+                                 batch_size=1, flush_interval_sec=0.1)
+        try:
+            self.assertTrue(writer.is_write_enabled())
+            for _ in range(2):
+                writer.start_session(initial_soc=90.0)
+                self.assertTrue(writer.log_telemetry(make_record()))
+                time.sleep(0.5)  # let the writer flush
+                writer.end_session(89.0, 20.0, 10.0, 1.0, 0.1)
+            self.assertEqual(len(writer.get_recent_telemetry()), 2)
+            self.assertEqual(writer.prune_old_sessions(keep_sessions=1), 1)
+        finally:
+            writer.close()
+
+        # The backend as the API account: delete-all works without TRUNCATE.
+        with psycopg.connect(self.db_url, row_factory=psycopg.rows.dict_row) as conn:
+            conn.execute("SET ROLE voltesse_api")
+            self.assertEqual(DatabaseManager.delete_sessions_audited(conn, None, "admin"), (1, 1))
+
     def test_clear_all_sessions(self):
         self.db.start_session(initial_soc=90.0)
         self.db.end_session(80.0, 50.0, 40.0, 10.0, 2.0)
