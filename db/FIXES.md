@@ -161,6 +161,7 @@ Found during test T04 (Historical data): the temperature and battery graphs only
 
 ### Smaller fixes
 
+- **Live page shows "Database unavailable" when the cockpit isn't streaming** (found during the Fix 3 tests). With no live stream, `/api/live` falls back to the newest readings in the database, which the page shows as STANDBY with the last packet time. Commit `ab79253` added `round(value, n)` on floating-point columns in that query, which PostgreSQL rejects, so the fallback always failed. It also turned a missing temperature into `0` (and estimated inverter and battery temperatures from the motor). Fix: cast to `numeric` before rounding, and send and show no value (`—`) for any temperature the reading doesn't have. Covered by `test_database_mode_empty_current_stale_and_null`, which had been failing since `ab79253`. Done: manually tested locally (STANDBY banner with last packet time, `—` for missing temperatures). Left for the frontend owner to decide: when the newest reading comes from a simulated session, the page shows the SIMULATION banner instead of STANDBY even if the data is old, and the CRITICAL THERMAL warning also shows for an old reading.
 - **Driver name goes to the wrong session.** With no session id given, the backend updates the session with the highest id instead of the active one. Fix: update the active session.
 - **Expired logins and throttle rows are never cleaned.** They pile up until someone logs in. Fix: clean them up periodically.
 - **Missing tests.** Add tests for backup, restore and delete permissions.

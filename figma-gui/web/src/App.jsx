@@ -383,12 +383,12 @@ function Live({ api, prefs }) {
   const m = data.metrics || {};
   const isStream = wsActive && wsData;
   const simulated = data.mode === 'SIMULATION' || data.source_type === 'SIMULATION';
-  const motTempF = m.motor_temp_f ?? m.temperature ?? 0;
+  const motTempF = m.motor_temp_f ?? m.temperature ?? null;  // null: no reading, shown as —
   const warnTempF = prefs.warning_temp || 160;
   const warnBat = prefs.warning_battery || 20;
-  const isHot = motTempF >= warnTempF;
+  const isHot = motTempF != null && motTempF >= warnTempF;
   const isLowSoc = (m.battery ?? 100) <= warnBat;
-  const tempTag = motTempF >= 195 ? 'HOT' : (motTempF >= 160 ? 'WARM' : 'OK');
+  const tempTag = motTempF == null ? '—' : motTempF >= 195 ? 'HOT' : (motTempF >= 160 ? 'WARM' : 'OK');
 
   const history = (data.history || []).map((pt, idx) => ({
     seconds: pt.seconds != null ? Number(pt.seconds) : idx,
@@ -397,7 +397,7 @@ function Live({ api, prefs }) {
     throttle: Number(pt.throttle ?? m.throttle_pct ?? 0),
     brake: Number(pt.brake ?? m.brake_pct ?? 0),
     power_kw: Number(pt.power_kw ?? (m.power_kw ?? 0)),
-    temperature: Number(pt.temperature ?? motTempF),
+    temperature: (pt.temperature ?? motTempF) == null ? null : Number(pt.temperature ?? motTempF),  // null leaves a gap
   }));
 
   return (

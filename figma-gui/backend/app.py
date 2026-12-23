@@ -473,18 +473,19 @@ def create_app(settings: Settings | None = None):
             if not latest:
                 return {'mode': 'DATABASE', 'status': 'No vehicle readings available', 'metrics': None, 'history': [], 'stale': True}
             rows = conn.execute('''SELECT extract(epoch FROM ("timestamp" - %s::timestamptz)) AS seconds,
-                round((motor_temperature * 9.0 / 5.0) + 32.0, 1) AS temperature,
+                round(((motor_temperature * 9.0 / 5.0) + 32.0)::numeric, 1) AS temperature,
                 speed_mph AS speed, motor_rpm AS rpm, coalesce(throttle_pct, 0.0) AS throttle,
-                coalesce(brake_pct, 0.0) AS brake, round(power_draw_watts / 1000.0, 2) AS power_kw
+                coalesce(brake_pct, 0.0) AS brake, round((power_draw_watts / 1000.0)::numeric, 2) AS power_kw
                 FROM telemetry_log WHERE session_id=%s
                 AND "timestamp" BETWEEN %s::timestamptz - interval '60 seconds' AND %s::timestamptz
                 ORDER BY "timestamp"''', (latest['timestamp'], latest['session_id'], latest['timestamp'], latest['timestamp'])).fetchall()
         stale = (datetime.now(timezone.utc) - latest['timestamp']).total_seconds() > 5
-        mot_f = round(latest['motor_temperature'] * 9.0 / 5.0 + 32.0, 1) if latest['motor_temperature'] is not None else 0.0
-        inv_c = latest['inverter_temp_c'] if 'inverter_temp_c' in latest and latest['inverter_temp_c'] is not None else None
-        bat_c = latest['battery_temp_c'] if 'battery_temp_c' in latest and latest['battery_temp_c'] is not None else None
-        inv_f = round(inv_c * 9.0 / 5.0 + 32.0, 1) if inv_c is not None else round(mot_f - 10.0, 1)
-        bat_f = round(bat_c * 9.0 / 5.0 + 32.0, 1) if bat_c is not None else round(mot_f - 22.0, 1)
+        # A reading without a temperature shows no value; never a made-up 0 or estimate.
+        def to_f(c):
+            return round(c * 9.0 / 5.0 + 32.0, 1) if c is not None else None
+        mot_f = to_f(latest['motor_temperature'])
+        inv_f = to_f(latest.get('inverter_temp_c'))
+        bat_f = to_f(latest.get('battery_temp_c'))
         power_w = float(latest['power_draw_watts'] or 0.0)
         power_kw = round(power_w / 1000.0, 2)
         soc = float(latest['battery_percent'] or 0.0)
