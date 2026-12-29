@@ -63,7 +63,14 @@ Look inside the database: `docker exec -it voltesse-db psql -U voltesse -d volte
 The container also creates a `voltesse_test` database the unit tests use. If your Docker volume already existed before this, create it once with:
 `docker exec voltesse-db psql -U voltesse -c "CREATE DATABASE voltesse_test;"`
 
-Everyday: `docker compose stop` / `docker compose start`, `./scripts/backup.sh` (saved in `backups/`), and `docker compose down -v` to wipe everything.
+Everyday: `docker compose stop` / `docker compose start`, and `docker compose down -v` to wipe everything.
+
+Backups: `scripts/backup.sh` is the one backup for everything (run by hand, by the technician portal, and every 5 days by `services/voltesse-backup.timer`). It runs `pg_dump` directly (no Docker; needs the PostgreSQL client tools), writes a `.dump` file (the format `restore.sh` reads) to `BACKUP_DIR` (default `figma-gui/backups/`), logs it in `backup_log` with its size, and keeps the newest `BACKUP_KEEP` files (default 10). It takes the connection from the standard `PG*` variables:
+
+```
+read -rs "PGPASSWORD?password: "; echo; export PGPASSWORD
+PGHOST=127.0.0.1 PGDATABASE=voltesse_dash PGUSER=voltesse_api ./scripts/backup.sh
+```
 
 The port is bound to `127.0.0.1`, so only your own computer can reach it.
 
@@ -90,7 +97,7 @@ Install PostgreSQL 16 directly, then create the same user and databases the cont
 4. Set `VOLTESSE_DB_URL` as in step 3 above and start the app. Optional sample data:
    `psql postgresql://voltesse:voltesse@localhost:5432/voltesse_dash -f schema.sql -f seed.sql`
 
-`scripts/seed.sh` and `scripts/backup.sh` only work with the Docker container. Without Docker, use `psql -f seed.sql` (above) and `pg_dump` directly. A Homebrew install lets local programs connect without a password; that is fine for development but not for the Pi.
+`scripts/seed.sh` only works with the Docker container. Without Docker, use `psql -f seed.sql` (above). `scripts/backup.sh` works either way. A Homebrew install lets local programs connect without a password; that is fine for development but not for the Pi.
 
 ## Moving to the Raspberry Pi
 

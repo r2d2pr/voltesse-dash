@@ -3,6 +3,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
-from backend.app import COOKIE, HASHER, connect, create_app
+from backend.app import BACKUP_SCRIPT, COOKIE, HASHER, PG_ENV, connect, create_app, pg_env
 from backend.config import Settings
 from backend.manage import create_user, migrate, seed_demo
 
@@ -174,22 +175,40 @@ def test_backup_failure_is_logged(setup,monkeypatch):
     assert client.get('/api/backups').json()[0]['backup_status']=='FAILED'
     assert not list(settings.backup_dir.glob('*.dump'))
 
+def last_backup(settings):
+    with connect(settings) as conn:
+        return conn.execute('SELECT * FROM backup_log ORDER BY backup_id DESC LIMIT 1').fetchone()
+
 def test_backup_private_file_and_safe_arguments(setup,monkeypatch):
+    if not shutil.which('pg_dump'): pytest.skip('Requires PostgreSQL client tools.')
     settings,client,password=setup
     sign_in(client,password)
-    def fake_dump(args,**kwargs):
-        assert args[0]=='pg_dump' and settings.database_url not in args
-        Path(args[-1]).write_bytes(b'test only')
-    monkeypatch.setattr(subprocess,'run',fake_dump)
+    real_run,calls=subprocess.run,[]
+    monkeypatch.setattr(subprocess,'run',lambda args,**kw: calls.append(args) or real_run(args,**kw))
     assert client.post('/api/backups').status_code==201
-    assert client.get('/api/backups').json()[0]['backup_status']=='SUCCESS'
-    assert list(settings.backup_dir.glob('*.dump'))[0].stat().st_mode & 0o777==0o600
+    # The API runs the shared script; the password only travels in the environment.
+    assert calls==[[str(BACKUP_SCRIPT),'MANUAL']]
+    row=last_backup(settings); f=settings.backup_dir/row['file_reference']
+    assert row['backup_type']=='MANUAL' and row['backup_status']=='SUCCESS'
+    assert row['file_size_bytes']==f.stat().st_size>0 and f.stat().st_mode & 0o777==0o600
 
-def test_real_pg_dump(setup):
+def test_backup_script_scheduled_keep_limit_and_failure(setup,tmp_path):
     if not shutil.which('pg_dump'): pytest.skip('Requires PostgreSQL client tools.')
-    _,client,password=setup
-    sign_in(client,password)
-    assert client.post('/api/backups').status_code==201
+    settings,_,_=setup
+    env=pg_env(settings.database_url)|{'BACKUP_DIR':str(settings.backup_dir),'BACKUP_KEEP':'2'}
+    ids=[]
+    for _ in range(3):
+        ids.append(int(subprocess.run([str(BACKUP_SCRIPT),'SCHEDULED'],env=env,check=True,capture_output=True,text=True).stdout))
+        time.sleep(1.1)  # distinct modification times, which decide what is kept
+    with connect(settings) as conn:
+        rows=conn.execute('SELECT backup_type,backup_status,initiated_by FROM backup_log WHERE backup_id=ANY(%s)',(ids,)).fetchall()
+    assert rows==[{'backup_type':'SCHEDULED','backup_status':'SUCCESS','initiated_by':None}]*3
+    assert sorted(int(p.name.split('_')[1]) for p in settings.backup_dir.glob('*.dump'))==ids[1:]
+    # pg_dump failing: the row says FAILED and no partial file is left.
+    (tmp_path/'bin').mkdir(); fake=tmp_path/'bin'/'pg_dump'; fake.write_text('#!/bin/sh\nexit 1\n'); fake.chmod(0o755)
+    r=subprocess.run([str(BACKUP_SCRIPT),'SCHEDULED'],env=env|{'PATH':f"{fake.parent}:{env['PATH']}"},capture_output=True,text=True)
+    assert r.returncode!=0 and last_backup(settings)['backup_status']=='FAILED'
+    assert len(list(settings.backup_dir.glob('*.dump')))==2
 
 def test_deleted_account_blocks_existing_session(setup):
     settings,client,password=setup
@@ -197,8 +216,10 @@ def test_deleted_account_blocks_existing_session(setup):
     with connect(settings) as conn: conn.execute("DELETE FROM technician_user WHERE username='tech@example.test'")
     assert client.get('/api/live').status_code==401
 
-def fake_dump(args,**kwargs):
-    Path(args[-1]).write_bytes(b'test only')
+def fake_dump(args,env,**kwargs):
+    """Stands in for db/scripts/backup.sh: marks the API's backup row SUCCESS."""
+    with psycopg.connect(**{k:env[v] for k,v in PG_ENV.items() if v in env}) as conn:
+        conn.execute("UPDATE backup_log SET backup_status='SUCCESS' WHERE backup_id=%s",(env['BACKUP_ID'],))
 
 def two_sessions(settings):
     with connect(settings) as conn:

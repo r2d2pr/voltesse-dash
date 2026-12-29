@@ -7,7 +7,7 @@ Status of the database hardening work: what was wrong, why it mattered, and how 
 | 1 | Only admins can delete, with audit trail and pre-delete backup | Done (`fa7d7d2`) |
 | 2 | No secrets in service files, restricted origins, service ordering | Code done, Pi tests pending |
 | 3 | Separate database accounts | Done locally, Pi setup pending |
-| 4 | Scheduled backups | Planned |
+| 4 | Scheduled backups | Code done, manual tests pending |
 | 5 | Restore script | Planned |
 | 6 | Retention | Planned |
 | 7 | Migrations | Planned |
@@ -92,6 +92,133 @@ Done as part of Fix 1. `grep -rn "DELETE FROM" src figma-gui/backend` finds dele
 
 **Still to do.** The same setup on the Pi: run `roles.sql`, set both passwords, and switch `/etc/voltesse/dash.env` and `figma-gui/.env` to the new accounts (`services/README.md`).
 
+### Fix 4: Scheduled backups
+
+**Problem.** Backups only happened by hand, in two different ways. `db/scripts/backup.sh` ran `pg_dump` inside the Docker container, wrote plain SQL to `db/backups/` and logged nothing. The API ran `pg_dump` itself, wrote `.dump` files to `figma-gui/backups/` and logged them in `backup_log`. Nothing ran every 5 days (PR-5), old backups were never removed, and the backup size was recorded nowhere.
+
+**Why it mattered.** Without a schedule, the newest backup is as old as the last time someone remembered. The script's plain-SQL files can't be read by `restore.sh` (Fix 5), and backups that aren't logged can't be found or checked.
+
+**Solution.**
+- `db/scripts/backup.sh` is now the only backup code. It logs a `backup_log` row (`STARTED`), runs `pg_dump --format=custom` directly (no Docker), then marks the row `SUCCESS` with the file name and size, or `FAILED` (and deletes the partial file). Files and folder are owner-only.
+- Afterwards it keeps the newest `BACKUP_KEEP` files (default 10, about 50 days) and deletes the rest. Their `backup_log` rows stay as history.
+- It takes the connection only from the standard `PG*` variables, never arguments, so the password never shows in the process list.
+- The API calls the same script (same `BACKUP_DIR`, same logging). It still creates the row first and holds the lock that stops two API backups at once, so a failure is logged even if the script can't start. Fix 1's pre-delete backups go through it too.
+- `services/voltesse-backup.timer` runs `voltesse-backup.service` on days 1, 6, 11, 16, 21 and 26 at 03:00, logged as `SCHEDULED`. `Persistent=true` makes up for a missed run as soon as the Pi is on again. Around the end of the month the gap is 3 to 6 days instead of 5. Settings live in `/etc/voltesse/backup.env` (`services/voltesse-backup.env.example`), using the `voltesse_api` account.
+- New `backup_log.file_size_bytes` column. `schema.sql` adds it to existing databases (`ADD COLUMN IF NOT EXISTS`) until Fix 7.
+- `migrate_to_pi.sh` keeps its one-off plain-SQL copy, now written inline.
+
+**Limit.** Only API backups take the lock. A timer run at the same moment as an API backup makes two dumps, which is harmless.
+
+**Tested (automated).** In `figma-gui/tests/test_api.py`: an API backup runs the script with no password in its arguments and leaves a `MANUAL`, `SUCCESS` row whose size matches an owner-only file; the script run as the timer logs `SCHEDULED` rows, keeps only the newest `BACKUP_KEEP` files, and logs `FAILED` without leaving a file when `pg_dump` fails.
+
+**Tested (manual).** Not yet. Committed before the manual tests; anyone on the team can run them with the steps below. Write the result here (date, who, pass or fail and what was seen), and move Fix 4 to **Done** when all four pass.
+
+#### Manual tests for Fix 4
+
+Steps 1, 2 and 4 run on any computer with the local Docker database. Step 3 needs the Pi (systemd). All commands start in the repository root.
+
+**Before you start (local).**
+1. Start the database: `docker compose up -d`. The container is `voltesse-db`, listening on `127.0.0.1:5432`.
+2. Choose the database to test on. Use a test database, not real data; below it is `voltesse_test`. If yours is named differently, change `voltesse_test` everywhere in these steps.
+3. Bring it up to date as the admin account (the container trusts its own socket, so no password is asked):
+   ```bash
+   docker exec -i voltesse-db psql -U voltesse -d voltesse_test -v ON_ERROR_STOP=1 < db/schema.sql
+   docker exec -i voltesse-db psql -U voltesse -d voltesse_test -v ON_ERROR_STOP=1 < db/roles.sql
+   ```
+   `schema.sql` adds the new `file_size_bytes` column; `roles.sql` (Fix 3) creates `voltesse_api` and its grants.
+4. If `voltesse_api` has no password yet, set one by hand: `docker exec -it voltesse-db psql -U voltesse -d voltesse_test -c '\password voltesse_api'`. Never write it in a file or commit it.
+5. `pg_dump` and `psql` must be on your PATH (`pg_dump --version`). The script runs them directly, not through Docker. On a Mac: `brew install libpq` and follow its PATH note.
+6. Backups go to `figma-gui/backups/`. Step 4 deletes older files there, so copy any you want to keep elsewhere first.
+7. In the terminal you will use, give the connection once. The password is typed, not shown, and kept out of the command line (this also avoids problems with `$` and other special characters):
+   ```bash
+   read -rs "PGPASSWORD?voltesse_api password: "; echo; export PGPASSWORD   # zsh; in bash: read -rsp "voltesse_api password: " PGPASSWORD; echo; export PGPASSWORD
+   export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=voltesse_test PGUSER=voltesse_api
+   ```
+
+A query used in several steps, to see the newest log rows:
+```bash
+docker exec voltesse-db psql -U voltesse -d voltesse_test -c "SELECT backup_id, backup_type, backup_status, file_reference, file_size_bytes, initiated_by FROM backup_log ORDER BY backup_id DESC LIMIT 3;"
+```
+
+**Step 1: a backup run by hand is saved and logged.**
+```bash
+db/scripts/backup.sh
+ls -l figma-gui/backups
+```
+Then run the query above.
+
+Pass:
+- The script prints `Backup <id> saved: ... (<n> bytes)`, then the id on its own line, with no error.
+- `figma-gui/backups/` has a new file `voltesse_<id>_<date>T<time>Z.dump` with permissions `-rw-------` (only the owner can read it).
+- The newest row has that `<id>`, `MANUAL`, `SUCCESS`, the same file name, and a `file_size_bytes` equal to the size `ls -l` shows. `initiated_by` is empty, because no web user started it.
+
+Then run it the way the timer does:
+```bash
+db/scripts/backup.sh SCHEDULED
+```
+Pass: a new file, and the newest row says `SCHEDULED`, `SUCCESS`, with a size.
+
+Optional failure check: `PGDATABASE=no_such_db db/scripts/backup.sh` must fail (non-zero exit, error message) and must not create a file. No row is written, because the database could not be reached.
+
+**Step 2: a backup from the web portal uses the same script.**
+1. In `figma-gui/.env`, set `DATABASE_URL=postgresql://voltesse_api@127.0.0.1:5432/voltesse_test` (no password in the URL) and `TELEMETRY_MODE=DATABASE`.
+2. In the terminal from step 7 (so `PGPASSWORD` is set), start the backend:
+   ```bash
+   cd figma-gui && python -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000
+   ```
+3. In a second terminal, start the web page: `npm run dev --prefix figma-gui/web`, and open `http://127.0.0.1:5173` (port 8000 is the API only).
+4. Log in as an admin, open **Backups** and make a backup.
+
+Pass:
+- The page shows the backup as successful.
+- A new `.dump` file is in `figma-gui/backups/` with `-rw-------`.
+- The newest row says `MANUAL`, `SUCCESS`, with the file name and size, and `initiated_by` is the id of the admin who logged in. That column is the only difference from step 1.
+
+Stop the backend and the web page (Ctrl+C) when done.
+
+**Step 3: the timer (Pi only).**
+1. First do the Fix 3 setup on the Pi (`roles.sql`, `\password voltesse_api`).
+2. Then follow the backup part of `services/README.md`:
+   - create `/etc/voltesse/backup.env` from `services/voltesse-backup.env.example`, with the real password, readable only by root (`chmod 600`);
+   - copy `voltesse-backup.service` and `voltesse-backup.timer` to `/etc/systemd/system/`;
+   - run `sudo systemctl daemon-reload` and `sudo systemctl enable --now voltesse-backup.timer`.
+3. Then:
+   ```bash
+   systemd-analyze verify /etc/systemd/system/voltesse-backup.service /etc/systemd/system/voltesse-backup.timer
+   systemd-analyze calendar '*-*-01,06,11,16,21,26 03:00:00'
+   systemctl list-timers voltesse-backup.timer
+   sudo systemctl start voltesse-backup.service
+   systemctl status voltesse-backup.service --no-pager
+   journalctl -u voltesse-backup.service -n 20 --no-pager
+   sudo -u postgres psql -d voltesse_dash -c "SELECT backup_id, backup_type, backup_status, file_reference, file_size_bytes FROM backup_log ORDER BY backup_id DESC LIMIT 1;"
+   ls -l /home/admin/voltesse-dash/figma-gui/backups
+   ```
+
+Pass:
+- `verify` prints nothing.
+- `calendar` and `list-timers` show the next run on day 1, 6, 11, 16, 21 or 26 at 03:00.
+- The service ends as `inactive (dead)` with `status=0/SUCCESS`.
+- The journal shows `Backup <id> saved`.
+- The row says `SCHEDULED`, `SUCCESS`, with a size, and the file is in the folder, owned by `admin`, with `-rw-------`.
+
+Optional: check that a missed run is made up. Power the Pi off over a scheduled time; after boot, `list-timers` shows it ran shortly after start-up.
+
+**Step 4: old backups are removed beyond the limit.** This deletes older `.dump` files in `figma-gui/backups/`.
+```bash
+ls -1 figma-gui/backups/voltesse_*.dump | wc -l      # how many there are now (needs 3 or more; run step 1 again if not)
+BACKUP_KEEP=3 db/scripts/backup.sh
+ls -lt figma-gui/backups
+```
+Then run the query with `LIMIT 10` instead of `LIMIT 3`.
+
+Pass:
+- The script prints one `Removed old backup ...` line for each file beyond 3.
+- `ls` shows exactly 3 `.dump` files, the newest ones (the new backup is first).
+- The rows of the removed backups are still in `backup_log`, as history.
+- Other files in the folder, if any, are not touched.
+
+**Still to do.** Run these manual tests (steps 1, 2 and 4 locally, step 3 on the Pi) and record the result above.
+
 ### Fix 9: Wait for PostgreSQL at boot
 
 Done as part of Fix 2 (service ordering). Still to be checked on the Pi.
@@ -99,14 +226,6 @@ Done as part of Fix 2 (service ordering). Still to be checked on the Pi.
 ---
 
 ## Planned
-
-### Fix 4: Scheduled backups
-
-**Problem.** Backups only happen by hand. The script and the API back up in different ways and to different places, and not every backup gets a `backup_log` row.
-
-**Plan.** One `db/scripts/backup.sh` that uses `pg_dump` directly (no Docker), writes to one configured folder and always logs to `backup_log`. The API calls the same script. A systemd timer runs it every 5 days, and backups beyond a set number are removed.
-
-**Pass when.** Manual, API and scheduled backups all land in one folder and are logged.
 
 ### Fix 5: Restore script
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Voltesse Dash database backup every 5 days (SRS PR-5)
+
+[Timer]
+# Days 1, 6, 11, 16, 21 and 26 at 03:00: every 5 days, except around the end of the month
+# (26th to the 1st is 3 to 6 days).
+OnCalendar=*-*-01,06,11,16,21,26 03:00:00
+# If the Pi was off at that time, back up as soon as it is on again.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

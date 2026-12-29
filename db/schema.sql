@@ -95,8 +95,11 @@ CREATE TABLE IF NOT EXISTS backup_log (
     backup_status     TEXT NOT NULL DEFAULT 'STARTED'
                       CHECK (backup_status IN ('STARTED', 'SUCCESS', 'FAILED')),
     file_reference    TEXT,
-    initiated_by      INT REFERENCES technician_user(technician_id) ON DELETE SET NULL
+    initiated_by      INT REFERENCES technician_user(technician_id) ON DELETE SET NULL,
+    file_size_bytes   BIGINT                   -- size of the backup file (db/scripts/backup.sh)
 );
+-- For databases created before file_size_bytes existed (until Fix 7 adds migrations).
+ALTER TABLE backup_log ADD COLUMN IF NOT EXISTS file_size_bytes BIGINT;
 CREATE INDEX IF NOT EXISTS idx_backup_time ON backup_log (backup_timestamp DESC);
 
 -- ---------------------------------------------------------------------

@@ -16,8 +16,10 @@ TARGET="${1:?Usage: $0 user@host}"
 DB_USER="${PI_DB_USER:-$POSTGRES_USER}"
 DB_NAME="${PI_DB_NAME:-$POSTGRES_DB}"
 
-./scripts/backup.sh
-LATEST=$(ls -t backups/*.sql | head -n 1)
+# One-off plain-SQL copy from the local Docker database (backup.sh makes .dump files for restore.sh).
+mkdir -p backups
+LATEST="backups/voltesse_$(date +%Y%m%d_%H%M%S).sql"
+docker exec voltesse-db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges > "$LATEST"
 
 echo "Copying $LATEST to $TARGET ..."
 scp "$LATEST" "$TARGET:/tmp/voltesse_restore.sql"

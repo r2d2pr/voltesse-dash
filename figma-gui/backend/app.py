@@ -11,7 +11,6 @@ import os
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -76,6 +75,19 @@ class DeleteAll(BaseModel):
 
 def connect(settings):
     return psycopg.connect(settings.database_url, row_factory=dict_row, connect_timeout=5, prepare_threshold=None)
+
+
+BACKUP_SCRIPT = Path(__file__).resolve().parents[2] / 'db' / 'scripts' / 'backup.sh'
+PG_ENV = {'host': 'PGHOST', 'port': 'PGPORT', 'user': 'PGUSER', 'password': 'PGPASSWORD', 'dbname': 'PGDATABASE',
+          'options': 'PGOPTIONS', 'sslmode': 'PGSSLMODE', 'sslrootcert': 'PGSSLROOTCERT', 'sslcert': 'PGSSLCERT',
+          'sslkey': 'PGSSLKEY'}
+
+
+def pg_env(url):
+    """Connection settings as PG* variables, so passwords never appear in command arguments."""
+    env = os.environ.copy()
+    env.update({PG_ENV[k]: v for k, v in conninfo_to_dict(url).items() if k in PG_ENV})
+    return env
 
 
 def digest(value):
@@ -607,7 +619,7 @@ def create_app(settings: Settings | None = None):
         return {'backup_id': run_backup(user), 'backup_status': 'SUCCESS'}
 
     def run_backup(user):
-        """Runs pg_dump and logs it in backup_log. Raises HTTPException unless it succeeded."""
+        """Runs db/scripts/backup.sh (logged in backup_log). Raises HTTPException unless it succeeded."""
         directory = settings.backup_dir
         with connect(settings) as conn:
             # Separate connection held for the duration: serialize resource-heavy backups.
@@ -616,28 +628,14 @@ def create_app(settings: Settings | None = None):
             backup_id = conn.execute("INSERT INTO backup_log(backup_type,initiated_by) VALUES ('MANUAL',%s) RETURNING backup_id",
                                      (user['technician_id'],)).fetchone()['backup_id']
             conn.commit()
-            path = None
             try:
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd, name = tempfile.mkstemp(prefix=f'voltesse_{backup_id}_', suffix='.dump', dir=directory)
-                os.close(fd)  # mkstemp uses 0600 permissions
-                path = Path(name)
-                info = conninfo_to_dict(settings.database_url)
-                env = os.environ.copy()
-                mapping = {'host':'PGHOST','port':'PGPORT','user':'PGUSER','password':'PGPASSWORD',
-                           'dbname':'PGDATABASE','sslmode':'PGSSLMODE','sslrootcert':'PGSSLROOTCERT',
-                           'sslcert':'PGSSLCERT','sslkey':'PGSSLKEY'}
-                for key, value in info.items():
-                    if key in mapping:
-                        env[mapping[key]] = value
-                env['PGCONNECT_TIMEOUT'] = '5'
-                subprocess.run(['pg_dump', '--format=custom', '--no-owner', '--file', str(path)],
-                               env=env, check=True, capture_output=True, timeout=120)
-                conn.execute("UPDATE backup_log SET backup_status='SUCCESS',file_reference=%s WHERE backup_id=%s", (path.name, backup_id))
-                conn.commit()
+                # Same script as the timer and manual backups: one folder, one way of logging.
+                # It writes the file, marks this row SUCCESS (name, size) and removes old files.
+                env = pg_env(settings.database_url) | {'BACKUP_ID': str(backup_id), 'BACKUP_DIR': str(directory)}
+                subprocess.run([str(BACKUP_SCRIPT), 'MANUAL'], env=env, check=True, capture_output=True, timeout=120)
             except (OSError, subprocess.SubprocessError):
-                if path:
-                    path.unlink(missing_ok=True)
+                for partial in directory.glob(f'voltesse_{backup_id}_*.dump'):  # e.g. after a timeout
+                    partial.unlink(missing_ok=True)
                 conn.execute("UPDATE backup_log SET backup_status='FAILED' WHERE backup_id=%s", (backup_id,))
                 conn.commit()
                 raise HTTPException(503, 'Backup failed. Check pg_dump installation and database connectivity on the backend host.')
